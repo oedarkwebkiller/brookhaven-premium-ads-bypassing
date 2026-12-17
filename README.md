@@ -1,6 +1,6 @@
 ﻿# Brookhaven Premium Ad Bypass (Delta / Android)
 
-Lua script for **Roblox Brookhaven RP** that scans and fires reward/ad-related remotes to claim premium/ad rewards without watching the rewarded video ads, plus a small in-game UI for manual/auto sweeps.
+Lua script for **Roblox Brookhaven RP** that scans and fires reward/ad-related remotes to claim premium/ad rewards without watching the rewarded video ads. It comes with a modern, draggable **tabbed menu** (Delta / Android friendly) for manual/auto sweeps, live settings and logs.
 
 > Target game: Brookhaven RP (PlaceId `4924922222`)
 
@@ -18,8 +18,13 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/oedarkwebkiller/brook
 - Scans `ReplicatedStorage` and `PlayerGui` for reward/premium identifiers (module keys, values, button/label text, attributes).
 - Tries a broad set of argument shapes against discovered remotes (RemoteEvent `FireServer` and RemoteFunction `InvokeServer`).
 - Optionally clicks visible ad/reward/claim GUI buttons (uses `firesignal` / `getconnections` when available).
-- Provides a draggable mobile-friendly UI: **Claim All**, **Auto: ON/OFF**, **Rescan**, **Close**.
-- Exposes a global API: `_G.BrookhavenAdBypass` / `shared.BrookhavenAdBypass`.
+- Provides a draggable, auto-scaling **menu with 4 tabs**:
+  - **ANA SAYFA** – status, live stats (sweeps / fired / attempts / errors), claim all, auto toggle, ad-button clicker, rescan, mini log preview.
+  - **AYARLAR** – toggles for auto claim, verbose console logging and GUI-button clicking; editable interval / delay / passes.
+  - **LOGLAR** – scrollable live log buffer with a clear button.
+  - **HAKKINDA** – version info, loadstring and disclaimer.
+- Header has **minimize** and **close** buttons; closing leaves a small floating **B** button to reopen the menu.
+- Exposes a global API: `_G.BrookhavenAdBypass` / `shared.BrookhavenAdBypass` (including `ShowMenu`, `HideMenu`, `ToggleMenu`).
 
 ## How it works (technical)
 
@@ -36,8 +41,10 @@ Because Brookhaven updates can rename remotes or change payload shapes, the scri
 
 1. Join Brookhaven RP.
 2. Execute the loadstring in Delta (or another executor).
-3. Press **Claim All** to run one sweep.
-4. Optionally enable **Auto** to keep sweeping (useful when reward UI appears later).
+3. The menu opens automatically. Press **TÜM ÖDÜLLERİ AL** on **ANA SAYFA** to run one sweep.
+4. Optionally enable **OTOMATİK** to keep sweeping (useful when reward UI appears later).
+5. Use **AYARLAR** to tune intervals/behaviour and **LOGLAR** to see what was detected.
+6. Minimize from the header or close it and tap the floating **B** button to bring it back.
 
 Console/API example:
 
@@ -45,10 +52,12 @@ Console/API example:
 local api = _G.BrookhavenAdBypass
 api.Config.ClaimDelay = 0.2
 api.Config.AutoClaimInterval = 10
-api:ScanRemotes()   -- optional (ScanRemotes is a function; see below)
+api.ScanRemotes()
 api.Sweep("manual")
 api.StartAuto()
 api.StopAuto()
+api.ToggleMenu()
+api.HideMenu()
 ```
 
 ## Configuration (top of the script)
@@ -58,7 +67,9 @@ api.StopAuto()
 - `ClaimDelay` (seconds) - delay between remote attempts
 - `Verbose` (bool) - console logging
 - `MaxPassesPerSweep` - retries per remote/target
-- `UIEnabled` (bool) - show/hide UI
+- `UIEnabled` (bool) - show/hide the menu
+- `ClickButtons` (bool) - also click discovered GUI claim/watch-ad buttons
+- `Version` (string) - shown in the menu header / About tab
 
 ## Notes / limits
 

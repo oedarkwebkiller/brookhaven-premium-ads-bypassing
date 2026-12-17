@@ -1,4 +1,4 @@
-﻿--[[
+--[[
     Brookhaven Premium Ad Bypass
     For Delta / Android executors (and other Luau executors)
     Goal: bypass the rewarded-ad gate and claim all available premium reward items.
@@ -23,6 +23,8 @@ local CONFIG = {
     Verbose            = true,   -- print discoveries/actions to console
     MaxPassesPerSweep  = 2,      -- how many times to retry each candidate per sweep
     UIEnabled          = true,
+    ClickButtons       = true,   -- also click discovered ad/reward GUI buttons
+    Version            = "2.0",
 }
 
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -43,19 +45,50 @@ local State = {
         Fires      = 0,
         Errors     = 0,
     },
+    Logs = {},   -- ring buffer shown in the Logs tab
 }
+
+-- Forward declarations used by the core logic to talk to the menu.
+local refreshLogs = function() end
+local uiRefresh   = function() end
+local UI = {
+    GuiName    = "BHAdBypassMenu",
+    ReopenName = "BHAdBypassReopen",
+    Refs       = nil,
+}
+local buildMenu, showMenu, hideMenu, toggleMenu
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Utils
 -- ─────────────────────────────────────────────────────────────────────────────
+local function packArgs(...)
+    local parts = {}
+    for i = 1, select("#", ...) do
+        parts[i] = tostring(select(i, ...))
+    end
+    return table.concat(parts, " ")
+end
+
+local function pushLog(msg, max)
+    table.insert(State.Logs, msg)
+    if #State.Logs > (max or 200) then
+        table.remove(State.Logs, 1)
+    end
+    refreshLogs()
+end
+
 local function log(...)
+    local msg = packArgs(...)
+    pushLog(msg)
     if CONFIG.Verbose then
-        print("[BH-AD-BYPASS]", ...)
+        print("[BH-AD-BYPASS]", msg)
     end
 end
 
 local function warnf(...)
-    warn("[BH-AD-BYPASS]", ...)
+    local msg = packArgs(...)
+    pushLog("[!] " .. msg)
+    warn("[BH-AD-BYPASS]", msg)
 end
 
 local function notify(title, text, duration)
@@ -510,6 +543,9 @@ end
 local function sweep(reason)
     if not State.Running then return end
     State.Stats.Sweeps = State.Stats.Sweeps + 1
+    if UI.Refs and UI.Refs.SetBusy then
+        UI.Refs.SetBusy(true, "Remote ve ödül ID'leri taranıyor...")
+    end
     log(("--- sweep #%d (%s) ---"):format(State.Stats.Sweeps, tostring(reason or "manual")))
 
     local remotes = scanRemotes()
@@ -542,19 +578,27 @@ local function sweep(reason)
     end
 
     -- Also poke GUI buttons (some games gate claim behind a local button that fires remotes)
-    local clicked = clickAdButtons()
+    local clicked = 0
+    if CONFIG.ClickButtons then
+        clicked = clickAdButtons()
+    end
 
     local summary = ("sweep done: remotes=%d ids=%d fired=%d clicked=%d attempts=%d errors=%d"):format(
         #remotes, #ids, State.Stats.Fires, clicked, State.Stats.Attempts, State.Stats.Errors
     )
     log(summary)
     notify("Brookhaven Ad Bypass", ("Sweep done. Fired %d calls, clicked %d buttons."):format(State.Stats.Fires, clicked), 4)
+    if UI.Refs and UI.Refs.SetBusy then
+        UI.Refs.SetBusy(false, ("Tamamlandı • %d remote, %d ID, %d buton"):format(#remotes, #ids, clicked))
+    end
+    uiRefresh()
     return totalFired
 end
 
 local function startAuto()
     if State.AutoLoop then return end
     CONFIG.AutoClaim = true
+    uiRefresh()
     State.AutoLoop = task.spawn(function()
         log("auto-claim loop started")
         while State.Running and CONFIG.AutoClaim do
@@ -578,178 +622,514 @@ end
 
 local function stopAuto()
     CONFIG.AutoClaim = false
+    uiRefresh()
 end
 
-local function destroyUI()
+-- ─────────────────────────────────────────────────────────────────────────────
+-- MENU UI  (modern tabbed panel, Delta / Android friendly)
+-- ─────────────────────────────────────────────────────────────────────────────
+local Theme = {
+    bg      = Color3.fromRGB(16, 17, 23),
+    panel   = Color3.fromRGB(24, 26, 34),
+    panel2  = Color3.fromRGB(32, 35, 46),
+    card    = Color3.fromRGB(40, 43, 56),
+    accent  = Color3.fromRGB(92, 124, 255),
+    accent2 = Color3.fromRGB(124, 152, 255),
+    green   = Color3.fromRGB(64, 190, 120),
+    red     = Color3.fromRGB(214, 72, 88),
+    text    = Color3.fromRGB(236, 238, 248),
+    dim     = Color3.fromRGB(150, 156, 180),
+    line    = Color3.fromRGB(58, 62, 82),
+}
+
+local function mkCorner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 8)
+    c.Parent = parent
+    return c
+end
+
+local function mkStroke(parent, color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color or Theme.line
+    s.Thickness = thickness or 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = parent
+    return s
+end
+
+local function mkText(parent, text, size, pos, opts)
+    opts = opts or {}
+    local t = Instance.new(opts.Box and "TextBox" or "TextLabel")
+    t.Name = opts.Name or "Text"
+    t.Size = size
+    t.Position = pos
+    t.BackgroundTransparency = opts.BG and 0 or 1
+    if opts.BG then t.BackgroundColor3 = opts.BG end
+    t.Text = text
+    t.TextColor3 = opts.Color or Theme.text
+    t.Font = opts.Font or Enum.Font.Gotham
+    t.TextSize = opts.TextSize or 11
+    t.TextXAlignment = opts.Align or Enum.TextXAlignment.Left
+    t.TextYAlignment = opts.YAlign or Enum.TextYAlignment.Center
+    t.TextWrapped = opts.Wrap == true
+    if opts.Box then t.ClearTextOnFocus = false end
+    t.Parent = parent
+    return t
+end
+
+local function mkButton(parent, text, size, pos, color, onClick, name)
+    local b = Instance.new("TextButton")
+    b.Name = name or "Button"
+    b.Size = size
+    b.Position = pos
+    local base = color or Theme.card
+    b.BackgroundColor3 = base
+    b.TextColor3 = Theme.text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.Text = text
+    b.AutoButtonColor = false
+    mkCorner(b, 9)
+    mkStroke(b, Theme.line, 1)
+    b.MouseEnter:Connect(function() b.BackgroundColor3 = base:Lerp(Theme.accent2, 0.25) end)
+    b.MouseLeave:Connect(function() b.BackgroundColor3 = base end)
+    b.MouseButton1Click:Connect(function() pcall(onClick, b) end)
+    b.Parent = parent
+    return b
+end
+
+-- returns setter(value, silent). Silent skips the onChange callback (used by uiRefresh).
+local function mkToggle(parent, title, desc, y, initial, onChange)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -4, 0, 50)
+    row.Position = UDim2.new(0, 2, 0, y)
+    row.BackgroundColor3 = Theme.card
+    mkCorner(row, 9)
+    row.Parent = parent
+
+    mkText(row, title, UDim2.new(1, -96, 0, 20), UDim2.new(0, 12, 0, 7), {Font = Enum.Font.GothamBold, TextSize = 12})
+    mkText(row, desc, UDim2.new(1, -96, 0, 16), UDim2.new(0, 12, 0, 29), {Color = Theme.dim, TextSize = 9})
+
+    local track = Instance.new("TextButton")
+    track.Size = UDim2.new(0, 44, 0, 24)
+    track.Position = UDim2.new(1, -54, 0.5, -12)
+    track.BackgroundColor3 = initial and Theme.green or Theme.panel2
+    track.Text = ""
+    mkCorner(track, 12)
+    mkStroke(track, Theme.line, 1)
+    track.Parent = row
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.BackgroundColor3 = Theme.text
+    mkCorner(knob, 9)
+    knob.Parent = track
+
+    local value = initial
+    local function set(v, silent)
+        value = v and true or false
+        track.BackgroundColor3 = value and Theme.green or Theme.panel2
+        knob.Position = value and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+        if not silent then pcall(onChange, value) end
+    end
+    set(initial, true)
+    track.MouseButton1Click:Connect(function() set(not value) end)
+    return set
+end
+
+local function mkNumber(parent, title, desc, y, initial, min, max, onChange)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -4, 0, 44)
+    row.Position = UDim2.new(0, 2, 0, y)
+    row.BackgroundColor3 = Theme.card
+    mkCorner(row, 9)
+    row.Parent = parent
+
+    mkText(row, title, UDim2.new(1, -96, 0, 20), UDim2.new(0, 12, 0, 4), {Font = Enum.Font.GothamBold, TextSize = 12})
+    mkText(row, desc, UDim2.new(1, -96, 0, 14), UDim2.new(0, 12, 0, 25), {Color = Theme.dim, TextSize = 9})
+
+    local box = mkText(row, tostring(initial), UDim2.new(0, 76, 0, 28), UDim2.new(1, -84, 0.5, -14), {
+        Box = true, BG = Theme.panel2, Font = Enum.Font.GothamBold, TextSize = 12,
+        Align = Enum.TextXAlignment.Center, Name = "NumberBox",
+    })
+    mkCorner(box, 7)
+    mkStroke(box, Theme.line, 1)
+    box.FocusLost:Connect(function()
+        local n = tonumber(box.Text)
+        if not n then box.Text = tostring(initial); return end
+        n = math.clamp(n, min, max)
+        if n == math.floor(n) then n = math.floor(n) end
+        box.Text = tostring(n)
+        pcall(onChange, n)
+    end)
+    return box
+end
+
+local function destroyMenu()
     local pg = getPlayerGui()
     if not pg then return end
-    local existing = pg:FindFirstChild("BHAdBypassUI")
-    if existing then existing:Destroy() end
+    for _, name in ipairs({ UI.GuiName, UI.ReopenName }) do
+        local old = pg:FindFirstChild(name)
+        if old then old:Destroy() end
+    end
+    UI.Refs = nil
+    refreshLogs = function() end
+    uiRefresh = function() end
 end
--- ─────────────────────────────────────────────────────────────────────────────
--- Small UI (Delta / mobile friendly)
--- ─────────────────────────────────────────────────────────────────────────────
-local function buildUI()
+
+buildMenu = function()
     if not CONFIG.UIEnabled then return end
     local pg = getPlayerGui()
     if not pg then return end
-
-    destroyUI()
+    destroyMenu()
 
     local gui = Instance.new("ScreenGui")
-    gui.Name = "BHAdBypassUI"
+    gui.Name = UI.GuiName
     gui.ResetOnSpawn = false
     gui.IgnoreGuiInset = true
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     gui.Parent = pg
 
-    local frame = Instance.new("Frame")
-    frame.Name = "Main"
-    frame.Size = UDim2.new(0, 300, 0, 210)
-    frame.Position = UDim2.new(0, 16, 0.35, 0)
-    frame.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
-    frame.BorderSizePixel = 0
-    frame.Active = true
-    frame.Draggable = true
-    frame.Parent = gui
+    local window = Instance.new("Frame")
+    window.Name = "Window"
+    window.Size = UDim2.new(0, 500, 0, 400)
+    window.Position = UDim2.new(0.5, 0, 0.5, 0)
+    window.AnchorPoint = Vector2.new(0.5, 0.5)
+    window.BackgroundColor3 = Theme.bg
+    window.BorderSizePixel = 0
+    window.Active = true
+    window.Draggable = true
+    mkCorner(window, 14)
+    mkStroke(window, Theme.accent, 1.5)
+    local uiScale = Instance.new("UIScale")
+    uiScale.Scale = math.clamp(math.min(workspace.CurrentCamera.ViewportSize.X, workspace.CurrentCamera.ViewportSize.Y) / 650, 0.72, 1)
+    uiScale.Parent = window
+    window.Parent = gui
 
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 12)
-    corner.Parent = frame
+    -- Header
+    local logo = Instance.new("Frame")
+    logo.Size = UDim2.new(0, 34, 0, 34)
+    logo.Position = UDim2.new(0, 12, 0, 13)
+    logo.BackgroundColor3 = Theme.accent
+    mkCorner(logo, 9)
+    logo.Parent = window
+    mkText(logo, "B", UDim2.new(1, 0, 1, 0), UDim2.new(0, 0, 0, 0), {
+        Color = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 18, Align = Enum.TextXAlignment.Center,
+    })
+    mkText(window, "Brookhaven Premium", UDim2.new(0, 260, 0, 20), UDim2.new(0, 56, 0, 15), {Font = Enum.Font.GothamBold, TextSize = 15})
+    mkText(window, "Ad Bypass Menu  •  v" .. CONFIG.Version, UDim2.new(0, 260, 0, 16), UDim2.new(0, 56, 0, 35), {Color = Theme.dim, TextSize = 10})
 
-    local stroke = Instance.new("UIStroke")
-    stroke.Color = Color3.fromRGB(90, 120, 255)
-    stroke.Thickness = 1.5
-    stroke.Parent = frame
+    local toggleMinimize
+    mkButton(window, "—", UDim2.new(0, 30, 0, 28), UDim2.new(1, -76, 0, 16), Theme.panel2, function() toggleMinimize() end, "Minimize")
+    mkButton(window, "×", UDim2.new(0, 30, 0, 28), UDim2.new(1, -40, 0, 16), Theme.red, function() hideMenu() end, "Close")
 
-    local title = Instance.new("TextLabel")
-    title.Name = "Title"
-    title.Size = UDim2.new(1, -20, 0, 36)
-    title.Position = UDim2.new(0, 10, 0, 8)
-    title.BackgroundTransparency = 1
-    title.Text = "Brookhaven Premium Ad Bypass"
-    title.TextColor3 = Color3.fromRGB(235, 235, 245)
-    title.Font = Enum.Font.GothamBold
-    title.TextSize = 14
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Parent = frame
+    local divider = Instance.new("Frame")
+    divider.Size = UDim2.new(1, -24, 0, 1)
+    divider.Position = UDim2.new(0, 12, 0, 60)
+    divider.BackgroundColor3 = Theme.line
+    divider.Parent = window
 
-    local sub = Instance.new("TextLabel")
-    sub.Name = "Sub"
-    sub.Size = UDim2.new(1, -20, 0, 18)
-    sub.Position = UDim2.new(0, 10, 0, 38)
-    sub.BackgroundTransparency = 1
-    sub.Text = "Claim all premium/ad rewards (no ad watch)"
-    sub.TextColor3 = Color3.fromRGB(160, 160, 180)
-    sub.Font = Enum.Font.Gotham
-    sub.TextSize = 11
-    sub.TextXAlignment = Enum.TextXAlignment.Left
-    sub.Parent = frame
+    -- Sidebar + content area
+    local sidebar = Instance.new("Frame")
+    sidebar.Size = UDim2.new(0, 118, 1, -80)
+    sidebar.Position = UDim2.new(0, 12, 0, 70)
+    sidebar.BackgroundColor3 = Theme.panel
+    mkCorner(sidebar, 10)
+    sidebar.Parent = window
 
-    local status = Instance.new("TextLabel")
-    status.Name = "Status"
-    status.Size = UDim2.new(1, -20, 0, 34)
-    status.Position = UDim2.new(0, 10, 0, 58)
-    status.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
-    status.TextColor3 = Color3.fromRGB(200, 220, 255)
-    status.Font = Enum.Font.Gotham
-    status.TextSize = 11
-    status.TextWrapped = true
-    status.TextXAlignment = Enum.TextXAlignment.Left
-    status.TextYAlignment = Enum.TextYAlignment.Top
-    status.Text = "Ready. Press Claim All to scan and fire reward remotes."
-    status.Parent = frame
-    local statusCorner = Instance.new("UICorner")
-    statusCorner.CornerRadius = UDim.new(0, 8)
-    statusCorner.Parent = status
-    local pad = Instance.new("UIPadding")
-    pad.PaddingLeft = UDim.new(0, 8)
-    pad.PaddingTop = UDim.new(0, 6)
-    pad.PaddingRight = UDim.new(0, 8)
-    pad.Parent = status
+    local content = Instance.new("Frame")
+    content.Size = UDim2.new(1, -152, 1, -80)
+    content.Position = UDim2.new(0, 140, 0, 70)
+    content.BackgroundTransparency = 1
+    content.Parent = window
 
-    local function makeButton(text, y, color)
-        local btn = Instance.new("TextButton")
-        btn.Size = UDim2.new(0.5, -14, 0, 34)
-        btn.Position = UDim2.new(0, 10 + (y % 2) * 145, 0, 102 + math.floor(y / 2) * 40)
-        btn.BackgroundColor3 = color
-        btn.TextColor3 = Color3.fromRGB(245, 245, 250)
-        btn.Font = Enum.Font.GothamBold
-        btn.TextSize = 12
-        btn.Text = text
-        btn.AutoButtonColor = true
-        btn.Parent = frame
-        local c = Instance.new("UICorner")
-        c.CornerRadius = UDim.new(0, 8)
-        c.Parent = btn
-        return btn
+    local footer = mkText(window, "Delta / Android uyumlu   •   Sürüklemek için başlığı tutun",
+        UDim2.new(1, -24, 0, 16), UDim2.new(0, 12, 1, -24), {Color = Theme.dim, TextSize = 9})
+
+    local pages, tabButtons = {}, {}
+    local function mkPage(name)
+        local p = Instance.new("Frame")
+        p.Name = name
+        p.Size = UDim2.new(1, 0, 1, 0)
+        p.BackgroundTransparency = 1
+        p.Visible = false
+        p.Parent = content
+        pages[name] = p
+        return p
     end
 
-    local claimBtn = makeButton("Claim All", 0, Color3.fromRGB(70, 110, 255))
-    local autoBtn  = makeButton("Auto: OFF", 1, Color3.fromRGB(60, 60, 75))
-    local scanBtn  = makeButton("Rescan", 2, Color3.fromRGB(60, 60, 75))
-    local closeBtn = makeButton("Close", 3, Color3.fromRGB(170, 60, 70))
-
-    local footer = Instance.new("TextLabel")
-    footer.Size = UDim2.new(1, -20, 0, 16)
-    footer.Position = UDim2.new(0, 10, 1, -22)
-    footer.BackgroundTransparency = 1
-    footer.Text = "Delta/Android safe • fires discovered reward remotes"
-    footer.TextColor3 = Color3.fromRGB(120, 120, 140)
-    footer.Font = Enum.Font.Gotham
-    footer.TextSize = 10
-    footer.TextXAlignment = Enum.TextXAlignment.Left
-    footer.Parent = frame
-
-    local function setStatus(text)
-        status.Text = text
+    local function showTab(name)
+        for key, page in pairs(pages) do page.Visible = (key == name) end
+        for key, btn in pairs(tabButtons) do
+            local on = (key == name)
+            btn.BackgroundColor3 = on and Theme.accent or Theme.panel2
+            btn.TextColor3 = on and Color3.new(1, 1, 1) or Theme.dim
+        end
     end
 
-    claimBtn.MouseButton1Click:Connect(function()
-        setStatus("Scanning and claiming...")
+    -- HOME ------------------------------------------------------------------
+    local home = mkPage("home")
+
+    local statusCard = Instance.new("Frame")
+    statusCard.Size = UDim2.new(1, 0, 0, 54)
+    statusCard.Position = UDim2.new(0, 0, 0, 4)
+    statusCard.BackgroundColor3 = Theme.card
+    mkCorner(statusCard, 9)
+    mkStroke(statusCard, Theme.line, 1)
+    statusCard.Parent = home
+    local statusTitle = mkText(statusCard, "Durum: Hazır", UDim2.new(1, -20, 0, 22), UDim2.new(0, 10, 0, 6), {Font = Enum.Font.GothamBold, TextSize = 13})
+    local statusSub = mkText(statusCard, "Başlamak için Tüm Ödülleri Al'a bas.", UDim2.new(1, -20, 0, 16), UDim2.new(0, 10, 0, 30), {Color = Theme.dim, TextSize = 10})
+
+    local statRefs = {}
+    local statDefs = {
+        {"Sweep", "Sweeps"}, {"Fired", "Fires"}, {"Deneme", "Attempts"}, {"Hata", "Errors"},
+    }
+    for i, def in ipairs(statDefs) do
+        local card = Instance.new("Frame")
+        card.Size = UDim2.new(0, 81, 0, 48)
+        card.Position = UDim2.new(0, 6 + (i - 1) * 85, 0, 66)
+        card.BackgroundColor3 = Theme.panel2
+        mkCorner(card, 8)
+        card.Parent = home
+        statRefs[def[2]] = mkText(card, "0", UDim2.new(1, 0, 0, 24), UDim2.new(0, 0, 0, 4), {
+            Font = Enum.Font.GothamBold, TextSize = 16, Align = Enum.TextXAlignment.Center,
+        })
+        mkText(card, def[1], UDim2.new(1, 0, 0, 14), UDim2.new(0, 0, 0, 30), {
+            Color = Theme.dim, TextSize = 9, Align = Enum.TextXAlignment.Center,
+        })
+    end
+
+    mkButton(home, "TÜM ÖDÜLLERİ AL", UDim2.new(1, 0, 0, 40), UDim2.new(0, 0, 0, 124), Theme.accent, function()
         task.spawn(function()
-            local ok, err = pcall(function() sweep("manual-ui") end)
-            if ok then
-                setStatus(("Done. Sweeps:%d Fires:%d Attempts:%d Errors:%d"):format(
-                    State.Stats.Sweeps, State.Stats.Fires, State.Stats.Attempts, State.Stats.Errors))
-            else
-                setStatus("Error: " .. tostring(err))
-                warnf(err)
+            local ok, err = pcall(function() sweep("menu") end)
+            if not ok then
+                if UI.Refs and UI.Refs.SetBusy then UI.Refs.SetBusy(false, "Hata: " .. tostring(err)) end
+                warnf("sweep error:", err)
             end
         end)
-    end)
+    end, "ClaimAll")
 
-    autoBtn.MouseButton1Click:Connect(function()
-        if CONFIG.AutoClaim then
-            stopAuto()
-            autoBtn.Text = "Auto: OFF"
-            autoBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 75)
-            setStatus("Auto-claim stopped.")
-        else
-            startAuto()
-            autoBtn.Text = "Auto: ON"
-            autoBtn.BackgroundColor3 = Color3.fromRGB(60, 140, 80)
-            setStatus("Auto-claim running every " .. tostring(CONFIG.AutoClaimInterval) .. "s.")
-        end
-    end)
+    local autoBtn = mkButton(home, "OTOMATİK: KAPALI", UDim2.new(1, 0, 0, 40), UDim2.new(0, 0, 0, 170), Theme.panel2, function()
+        if CONFIG.AutoClaim then stopAuto() else startAuto() end
+        uiRefresh()
+    end, "Auto")
 
-    scanBtn.MouseButton1Click:Connect(function()
+    mkButton(home, "REKLAM BUTONLARI", UDim2.new(0.5, -3, 0, 38), UDim2.new(0, 0, 0, 218), Theme.panel2, function()
         task.spawn(function()
-            setStatus("Scanning remotes/ids...")
+            local n = clickAdButtons()
+            if UI.Refs and UI.Refs.SetBusy then
+                UI.Refs.SetBusy(false, ("%d reklam butonuna tıklandı"):format(n))
+            end
+        end)
+    end, "ClickButtons")
+
+    mkButton(home, "YENİDEN TARA", UDim2.new(0.5, -3, 0, 38), UDim2.new(0.5, 3, 0, 218), Theme.panel2, function()
+        task.spawn(function()
             local remotes = scanRemotes()
             local ids = collectRewardIds()
             local buttons = findAdButtons()
-            setStatus(("Found %d remotes, %d ids, %d buttons."):format(#remotes, #ids, #buttons))
+            if UI.Refs and UI.Refs.SetBusy then
+                UI.Refs.SetBusy(false, ("%d remote • %d ID • %d buton"):format(#remotes, #ids, #buttons))
+            end
+            uiRefresh()
         end)
+    end, "Rescan")
+
+    local miniCard = Instance.new("Frame")
+    miniCard.Size = UDim2.new(1, 0, 0, 52)
+    miniCard.Position = UDim2.new(0, 0, 0, 266)
+    miniCard.BackgroundColor3 = Theme.panel2
+    mkCorner(miniCard, 8)
+    miniCard.Parent = home
+    mkText(miniCard, "SON İŞLEMLER", UDim2.new(1, -16, 0, 14), UDim2.new(0, 8, 0, 4), {Color = Theme.dim, TextSize = 9})
+    local miniLog = mkText(miniCard, "", UDim2.new(1, -16, 0, 30), UDim2.new(0, 8, 0, 18), {
+        TextSize = 9, YAlign = Enum.TextYAlignment.Top, Wrap = true, Name = "MiniLog",
+    })
+
+    -- SETTINGS --------------------------------------------------------------
+    local settings = mkPage("settings")
+    local toggles = {}
+    toggles.AutoClaim = mkToggle(settings, "Otomatik talep", "Belirlenen aralıkla sürekli tarama yapar", 6, CONFIG.AutoClaim, function(v)
+        if v then startAuto() else stopAuto() end
+    end)
+    toggles.Verbose = mkToggle(settings, "Detaylı konsol logu", "Keşif ve işlemleri konsola yazdırır", 60, CONFIG.Verbose, function(v)
+        CONFIG.Verbose = v
+    end)
+    toggles.ClickButtons = mkToggle(settings, "Reklam butonlarına tıkla", "GUI'deki claim / watch ad butonlarını tetikler", 114, CONFIG.ClickButtons, function(v)
+        CONFIG.ClickButtons = v
     end)
 
-    closeBtn.MouseButton1Click:Connect(function()
-        stopAuto()
-        State.Running = false
-        gui:Destroy()
-    end)
+    local numbers = {}
+    numbers.AutoClaimInterval = mkNumber(settings, "Otomatik aralık (sn)", "Tarama arasındaki bekleme süresi", 174, CONFIG.AutoClaimInterval, 1, 120, function(v) CONFIG.AutoClaimInterval = v end)
+    numbers.ClaimDelay = mkNumber(settings, "İşlem gecikmesi (sn)", "Remote çağrıları arasındaki gecikme", 222, CONFIG.ClaimDelay, 0, 2, function(v) CONFIG.ClaimDelay = v end)
+    numbers.MaxPassesPerSweep = mkNumber(settings, "Her sweep denemesi", "Remote/ID çifti başına tekrar sayısı", 270, CONFIG.MaxPassesPerSweep, 1, 10, function(v) CONFIG.MaxPassesPerSweep = v end)
+
+    -- LOGS ------------------------------------------------------------------
+    local logsPage = mkPage("logs")
+    local logBox = Instance.new("ScrollingFrame")
+    logBox.Size = UDim2.new(1, 0, 1, -44)
+    logBox.Position = UDim2.new(0, 0, 0, 4)
+    logBox.BackgroundColor3 = Theme.panel2
+    logBox.BorderSizePixel = 0
+    logBox.ScrollBarThickness = 4
+    logBox.ScrollBarImageColor3 = Theme.accent
+    logBox.CanvasSize = UDim2.new(0, 0, 0, 0)
+    mkCorner(logBox, 8)
+    logBox.Parent = logsPage
+    mkButton(logsPage, "LOGLARI TEMİZLE", UDim2.new(0, 132, 0, 30), UDim2.new(1, -132, 1, -34), Theme.red, function()
+        for i = #State.Logs, 1, -1 do State.Logs[i] = nil end
+        refreshLogs()
+    end, "ClearLogs")
+
+    -- ABOUT -----------------------------------------------------------------
+    local about = mkPage("about")
+    mkText(about, "Brookhaven Premium Ad Bypass", UDim2.new(1, 0, 0, 26), UDim2.new(0, 0, 0, 8), {Font = Enum.Font.GothamBold, TextSize = 15})
+    mkText(about, "Sürüm " .. CONFIG.Version .. "   •   Delta / Android / Luau", UDim2.new(1, 0, 0, 18), UDim2.new(0, 0, 0, 36), {Color = Theme.dim, TextSize = 10})
+    mkText(about, "Reklam izlemeden ödül remote'larını keşfeder ve tetikler. Tüm işlemler istemci tarafında çalışır.",
+        UDim2.new(1, 0, 0, 52), UDim2.new(0, 0, 0, 64), {TextSize = 11, Wrap = true, YAlign = Enum.TextYAlignment.Top})
+    mkText(about, 'loadstring(game:HttpGet("https://raw.githubusercontent.com/oedarkwebkiller/brookhaven-premium-ads-bypassing/main/brookhaven_premium_ad_bypass.lua"))()',
+        UDim2.new(1, 0, 0, 56), UDim2.new(0, 0, 0, 126), {
+            Box = true, BG = Theme.panel2, Color = Theme.accent2, Font = Enum.Font.Code, TextSize = 9,
+            YAlign = Enum.TextYAlignment.Top, Wrap = true, Name = "Loadstring",
+        })
+    mkText(about, "Eğitim/araştırma amaçlıdır. Kullanım sorumluluğu sizdedir.",
+        UDim2.new(1, 0, 0, 18), UDim2.new(0, 0, 1, -30), {Color = Theme.dim, TextSize = 9})
+
+    -- Sidebar tabs
+    local tabDefs = {
+        {"home", "ANA SAYFA"}, {"settings", "AYARLAR"}, {"logs", "LOGLAR"}, {"about", "HAKKINDA"},
+    }
+    for i, def in ipairs(tabDefs) do
+        local key, text = def[1], def[2]
+        local btn = mkButton(sidebar, "  " .. text, UDim2.new(1, -12, 0, 38), UDim2.new(0, 6, 0, 8 + (i - 1) * 46),
+            Theme.panel2, function() showTab(key) end, "Tab_" .. key)
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+        tabButtons[key] = btn
+    end
+    mkText(sidebar, "v" .. CONFIG.Version, UDim2.new(1, -12, 0, 18), UDim2.new(0, 6, 1, -26), {
+        Color = Theme.dim, TextSize = 9, Align = Enum.TextXAlignment.Center,
+    })
+    showTab("home")
+
+    -- Floating reopen button (shown when the menu is closed)
+    local reopen = mkButton(gui, "B", UDim2.new(0, 50, 0, 50), UDim2.new(0, 16, 0.5, -25), Theme.accent,
+        function() showMenu() end, UI.ReopenName)
+    reopen.Visible = false
+
+    toggleMinimize = function()
+        local minimized = window.Size.Y.Offset < 100
+        window.Size = minimized and UDim2.new(0, 500, 0, 400) or UDim2.new(0, 500, 0, 60)
+        sidebar.Visible = minimized
+        content.Visible = minimized
+        footer.Visible = minimized
+        divider.Visible = minimized
+    end
+
+    -- Live view of the log buffer (throttled so mobile executors stay smooth)
+    local lastLogRender = 0
+    local logRenderQueued = false
+    local function renderLogs()
+        local now = os.clock()
+        if now - lastLogRender < 0.15 then
+            if not logRenderQueued then
+                logRenderQueued = true
+                task.delay(0.15, function()
+                    logRenderQueued = false
+                    renderLogs()
+                end)
+            end
+            return
+        end
+        lastLogRender = now
+        local box = UI.Refs and UI.Refs.LogBox
+        if box then
+            box:ClearAllChildren()
+            local lines = State.Logs
+            local total = #lines
+            local startAt = math.max(1, total - 80 + 1)
+            local y = 0
+            for i = startAt, total do
+                local line = lines[i]
+                local isWarn = string.sub(line, 1, 3) == "[!]"
+                mkText(box, line, UDim2.new(1, -8, 0, 16), UDim2.new(0, 4, 0, y), {
+                    Color = isWarn and Theme.red or Theme.text, TextSize = 9,
+                    Font = Enum.Font.Code, Name = "Line",
+                })
+                y = y + 16
+            end
+            box.CanvasSize = UDim2.new(0, 0, 0, y)
+        end
+        local mini = UI.Refs and UI.Refs.MiniLog
+        if mini then
+            local lines = State.Logs
+            local n = #lines
+            local out = {}
+            for i = math.max(1, n - 1), n do
+                out[#out + 1] = "• " .. tostring(lines[i] or "")
+            end
+            mini.Text = table.concat(out, "\n")
+        end
+    end
+
+    local function refreshUI()
+        local r = UI.Refs
+        if not r then return end
+        r.StatSweeps.Text = tostring(State.Stats.Sweeps)
+        r.StatFires.Text = tostring(State.Stats.Fires)
+        r.StatAttempts.Text = tostring(State.Stats.Attempts)
+        r.StatErrors.Text = tostring(State.Stats.Errors)
+        r.StatusTitle.Text = CONFIG.AutoClaim and "Durum: Otomatik açık" or "Durum: Hazır"
+        r.StatusSub.Text = ("Remote %d  •  ID %d  •  Buton %d"):format(
+            #State.Discovered.Remotes, #State.Discovered.RewardIds, #State.Discovered.AdButtons)
+        r.AutoBtn.Text = CONFIG.AutoClaim and "OTOMATİK: AÇIK" or "OTOMATİK: KAPALI"
+        r.AutoBtn.BackgroundColor3 = CONFIG.AutoClaim and Theme.green or Theme.panel2
+        for key, setter in pairs(r.Toggles) do setter(CONFIG[key], true) end
+        for key, box in pairs(r.Numbers) do
+            if not box:IsFocused() then box.Text = tostring(CONFIG[key]) end
+        end
+    end
+
+    UI.Refs = {
+        gui = gui, window = window, sidebar = sidebar, content = content,
+        footer = footer, divider = divider, reopen = reopen,
+        LogBox = logBox, MiniLog = miniLog,
+        StatSweeps = statRefs.Sweeps, StatFires = statRefs.Fires,
+        StatAttempts = statRefs.Attempts, StatErrors = statRefs.Errors,
+        StatusTitle = statusTitle, StatusSub = statusSub, AutoBtn = autoBtn,
+        Toggles = toggles, Numbers = numbers,
+        SetBusy = function(busy, text)
+            statusTitle.Text = busy and "Durum: Çalışıyor..." or "Durum: Hazır"
+            if text then statusSub.Text = text end
+        end,
+    }
+
+    refreshLogs = renderLogs
+    uiRefresh = refreshUI
+    refreshUI()
+    renderLogs()
 
     return gui
+end
+
+showMenu = function()
+    local r = UI.Refs
+    if not r then return buildMenu() end
+    r.window.Visible = true
+    if r.reopen then r.reopen.Visible = false end
+end
+
+hideMenu = function()
+    local r = UI.Refs
+    if not r then return end
+    r.window.Visible = false
+    if r.reopen then r.reopen.Visible = true end
+    stopAuto()
+end
+
+toggleMenu = function()
+    local r = UI.Refs
+    if not r or not r.window.Visible then showMenu() else hideMenu() end
 end
 
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -760,9 +1140,9 @@ local function boot()
     log("PlaceId:", game.PlaceId, "JobId:", game.JobId)
 
     if CONFIG.UIEnabled then
-        local ok, err = pcall(buildUI)
+        local ok, err = pcall(buildMenu)
         if not ok then
-            warnf("UI build failed:", err)
+            warnf("Menu build failed:", err)
         end
     end
 
@@ -774,7 +1154,8 @@ local function boot()
     end)
     if not ok then warnf("initial scan error:", err) end
 
-    notify("Brookhaven Ad Bypass", "Loaded. Use the UI to Claim All / Auto.", 5)
+    uiRefresh()
+    notify("Brookhaven Ad Bypass", "Loaded. Use the menu to Claim All / Auto.", 5)
 
     return {
         Sweep = sweep,
@@ -783,6 +1164,9 @@ local function boot()
         ScanRemotes = scanRemotes,
         ScanIds = collectRewardIds,
         ScanButtons = findAdButtons,
+        ShowMenu = showMenu,
+        HideMenu = hideMenu,
+        ToggleMenu = toggleMenu,
         State = State,
         Config = CONFIG,
     }
