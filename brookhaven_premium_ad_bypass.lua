@@ -24,7 +24,20 @@ local CONFIG = {
     MaxPassesPerSweep  = 2,      -- how many times to retry each candidate per sweep
     UIEnabled          = true,
     ClickButtons       = true,   -- also click discovered ad/reward GUI buttons
-    Version            = "2.0",
+
+    -- Safety / risk reduction (NOT a ban guarantee - server-side checks still decide)
+    Stealth            = true,   -- conservative pacing, fewer calls, safer payloads
+    SafetyAutoStop     = true,   -- stop at sweep/time/error limits
+    StartDelay         = 8,      -- seconds before the first sweep is allowed
+    MaxCallsPerSweep   = 35,     -- hard cap on remote calls per sweep
+    CooldownMin        = 20,     -- min auto-sweep cooldown (seconds)
+    CooldownMax        = 40,     -- max auto-sweep cooldown (seconds)
+    MaxSweeps          = 30,     -- auto-stop after this many sweeps
+    MaxRuntime         = 900,    -- auto-stop after this many seconds
+    JitterMax          = 0.25,   -- extra random delay per call
+    MinRemoteScore     = 4,      -- only touch high-confidence remotes in stealth mode
+    ErrorLimit         = 8,      -- stop if failed calls reach this many
+    Version            = "2.1",
 }
 
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -46,6 +59,14 @@ local State = {
         Errors     = 0,
     },
     Logs = {},   -- ring buffer shown in the Logs tab
+    Safety = {
+        Armed          = false,
+        ArmedAt        = 0,
+        StartedAt      = 0,
+        Stopped        = false,
+        StopReason     = nil,
+        CallsThisSweep = 0,
+    },
 }
 
 -- Forward declarations used by the core logic to talk to the menu.
@@ -106,6 +127,58 @@ local function safeWait(seconds)
     while os.clock() - t < seconds do
         RunService.Heartbeat:Wait()
     end
+end
+
+local function randomBetween(a, b)
+    if b <= a then return a end
+    return a + math.random() * (b - a)
+end
+
+local function shuffle(list)
+    for i = #list, 2, -1 do
+        local j = math.random(1, i)
+        list[i], list[j] = list[j], list[i]
+    end
+    return list
+end
+
+-- Wait out the initial safety delay before any remote is touched.
+local function waitForArm()
+    if State.Safety.Armed then return end
+    local remain = State.Safety.ArmedAt - os.clock()
+    if remain > 0 then
+        if UI.Refs and UI.Refs.SetBusy then
+            UI.Refs.SetBusy(true, ("Güvenli başlatma: %d sn"):format(math.ceil(remain)))
+        end
+        safeWait(remain)
+    end
+    State.Safety.Armed = true
+end
+
+-- Panic / limit switch: stops auto loop and blocks every further action.
+local function disarm(reason)
+    CONFIG.AutoClaim = false
+    if State.AutoLoop then
+        pcall(task.cancel, State.AutoLoop)
+        State.AutoLoop = nil
+    end
+    State.Safety.Stopped = true
+    State.Safety.StopReason = tostring(reason)
+    if UI.Refs and UI.Refs.SetBusy then
+        UI.Refs.SetBusy(false, "Güvenlik durdurdu: " .. tostring(reason))
+    end
+    notify("BH • Güvenlik", "Tüm işlemler durduruldu: " .. tostring(reason), 5)
+    warnf("safety stop:", reason)
+    uiRefresh()
+end
+
+local function resumeSafety()
+    State.Safety.Stopped = false
+    State.Safety.StopReason = nil
+    State.Safety.ArmedAt = os.clock() + randomBetween(CONFIG.StartDelay * 0.5, CONFIG.StartDelay)
+    State.Safety.Armed = false
+    notify("BH • Güvenlik", "Koruma yeniden aktif, işlemler devam ediyor.", 4)
+    uiRefresh()
 end
 
 local function isRemote(obj)
@@ -418,20 +491,42 @@ local function buildArgVariants(rewardId)
     return variants
 end
 
+-- In stealth mode we only send a handful of realistic shapes instead of
+-- fuzzing every possible payload (fuzzing is the noisiest thing we do).
+local function buildSafeVariants(rewardId)
+    local variants = {}
+    local function push(...) variants[#variants + 1] = {...} end
+    push()
+    push(true)
+    if rewardId ~= nil and rewardId ~= "" then
+        push(rewardId)
+        push("Claim", rewardId)
+        push({RewardId = rewardId})
+        push({action = "claim", rewardId = rewardId})
+    end
+    return variants
+end
+
 local function attemptClaimOnRemote(remote, rewardId)
     local keyBase = remote:GetFullName() .. "::" .. tostring(rewardId)
-    local variants = buildArgVariants(rewardId)
+    local variants = CONFIG.Stealth and buildSafeVariants(rewardId) or buildArgVariants(rewardId)
     local firedAny = false
 
     for i, args in ipairs(variants) do
+        if CONFIG.Stealth and State.Safety.CallsThisSweep >= CONFIG.MaxCallsPerSweep then
+            break
+        end
         local ok, err = safeFireRemote(remote, table.unpack(args))
         State.Stats.Attempts = State.Stats.Attempts + 1
+        State.Safety.CallsThisSweep = State.Safety.CallsThisSweep + (ok and 1 or 0)
         if ok then
             firedAny = true
             log(("fired %s with variant #%d (%d args)"):format(remote:GetFullName(), i, #args))
         end
-        -- small pacing to avoid flooding remotes
-        if i % 6 == 0 then
+        -- pacing: jittered waits look far less like a bot than fixed bursts
+        if CONFIG.Stealth then
+            safeWait(randomBetween(0.05, CONFIG.JitterMax))
+        elseif i % 6 == 0 then
             RunService.Heartbeat:Wait()
         end
     end
@@ -444,8 +539,9 @@ end
 
 local function shouldTryRemote(entry)
     if not entry or not entry.obj or not entry.obj.Parent then return false end
-    -- Skip very generic remotes with low score unless name is strongly matching
-    if entry.score < 2 then return false end
+    if CONFIG.Stealth and entry.obj:IsA("RemoteFunction") then return false end
+    local minScore = CONFIG.Stealth and CONFIG.MinRemoteScore or 2
+    if entry.score < minScore then return false end
     return true
 end
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -522,12 +618,15 @@ end
 local function clickAdButtons()
     local buttons = findAdButtons()
     local clicked = 0
+    local limit = CONFIG.Stealth and 3 or math.huge
     for _, btn in ipairs(buttons) do
+        if clicked >= limit then break end
         if btn and btn.Parent then
             local did = clickGuiButton(btn)
             if did then
                 clicked = clicked + 1
                 log("clicked GUI button:", btn:GetFullName())
+                if CONFIG.Stealth then safeWait(randomBetween(0.2, 0.7)) end
             end
         end
     end
@@ -541,15 +640,34 @@ end
 -- Main sweep: attempt to claim everything
 -- ─────────────────────────────────────────────────────────────────────────────
 local function sweep(reason)
-    if not State.Running then return end
+    if not State.Running or State.Safety.Stopped then return end
+
+    -- Safety gates: initial delay, sweep cap, runtime cap and error backoff.
+    if CONFIG.Stealth then
+        waitForArm()
+        if State.Safety.Stopped then return end
+        if CONFIG.SafetyAutoStop and State.Stats.Sweeps >= CONFIG.MaxSweeps then
+            disarm("maksimum sweep sınırı")
+            return
+        end
+        if CONFIG.SafetyAutoStop and (os.clock() - State.Safety.StartedAt) > CONFIG.MaxRuntime then
+            disarm("maksimum çalışma süresi")
+            return
+        end
+        if State.Stats.Errors >= CONFIG.ErrorLimit then
+            disarm("hata eşiği aşıldı")
+            return
+        end
+    end
+
     State.Stats.Sweeps = State.Stats.Sweeps + 1
+    State.Safety.CallsThisSweep = 0
     if UI.Refs and UI.Refs.SetBusy then
         UI.Refs.SetBusy(true, "Remote ve ödül ID'leri taranıyor...")
     end
     log(("--- sweep #%d (%s) ---"):format(State.Stats.Sweeps, tostring(reason or "manual")))
 
-    local remotes = scanRemotes()
-    local ids = collectRewardIds()
+    local remotes, ids = scanRemotes(), collectRewardIds()
 
     -- If we found no IDs, still try remotes with no-arg/boolean payloads
     local targets = {}
@@ -559,19 +677,30 @@ local function sweep(reason)
         for _, id in ipairs(ids) do table.insert(targets, id) end
     end
 
+    -- Randomise order so the pattern is not identical on every sweep.
+    if CONFIG.Stealth then
+        shuffle(remotes)
+        shuffle(targets)
+    end
+
+    local passes = CONFIG.Stealth and 1 or CONFIG.MaxPassesPerSweep
     local totalFired = 0
     for _, entry in ipairs(remotes) do
-        if not State.Running then break end
+        if not State.Running or State.Safety.Stopped then break end
+        if CONFIG.Stealth and State.Safety.CallsThisSweep >= CONFIG.MaxCallsPerSweep then break end
         if shouldTryRemote(entry) then
-            for pass = 1, CONFIG.MaxPassesPerSweep do
+            for pass = 1, passes do
                 for _, rewardId in ipairs(targets) do
-                    if not State.Running then break end
+                    if not State.Running or State.Safety.Stopped then break end
+                    if CONFIG.Stealth and State.Safety.CallsThisSweep >= CONFIG.MaxCallsPerSweep then break end
                     local rid = (rewardId == "__NO_ID__") and nil or rewardId
                     local ok = attemptClaimOnRemote(entry.obj, rid)
                     if ok then totalFired = totalFired + 1 end
-                    if CONFIG.ClaimDelay and CONFIG.ClaimDelay > 0 then
-                        safeWait(CONFIG.ClaimDelay)
+                    local delay = CONFIG.ClaimDelay or 0
+                    if CONFIG.Stealth then
+                        delay = delay + randomBetween(0.05, CONFIG.JitterMax)
                     end
+                    if delay > 0 then safeWait(delay) end
                 end
             end
         end
@@ -579,8 +708,13 @@ local function sweep(reason)
 
     -- Also poke GUI buttons (some games gate claim behind a local button that fires remotes)
     local clicked = 0
-    if CONFIG.ClickButtons then
+    if CONFIG.ClickButtons and not State.Safety.Stopped then
         clicked = clickAdButtons()
+    end
+
+    if CONFIG.Stealth and State.Stats.Errors >= CONFIG.ErrorLimit then
+        disarm("hata eşiği aşıldı")
+        return totalFired
     end
 
     local summary = ("sweep done: remotes=%d ids=%d fired=%d clicked=%d attempts=%d errors=%d"):format(
@@ -597,20 +731,26 @@ end
 
 local function startAuto()
     if State.AutoLoop then return end
+    if State.Safety.Stopped then
+        notify("BH • Güvenlik", "Önce korumayı sürdürmeniz gerekiyor.", 4)
+        return
+    end
     CONFIG.AutoClaim = true
     uiRefresh()
     State.AutoLoop = task.spawn(function()
         log("auto-claim loop started")
-        while State.Running and CONFIG.AutoClaim do
+        while State.Running and CONFIG.AutoClaim and not State.Safety.Stopped do
             local ok, err = pcall(function()
                 sweep("auto")
             end)
-            if not ok then
-                warnf("auto sweep error:", err)
-            end
+            if not ok then warnf("auto sweep error:", err) end
+            -- Random cooldown instead of a fixed interval (less bot-like).
+            local cooldown = CONFIG.Stealth
+                and math.max(1, randomBetween(CONFIG.CooldownMin, CONFIG.CooldownMax))
+                or CONFIG.AutoClaimInterval
             local waited = 0
-            while waited < CONFIG.AutoClaimInterval do
-                if not State.Running or not CONFIG.AutoClaim then break end
+            while waited < cooldown do
+                if not State.Running or not CONFIG.AutoClaim or State.Safety.Stopped then break end
                 safeWait(1)
                 waited = waited + 1
             end
@@ -793,7 +933,7 @@ buildMenu = function()
 
     local window = Instance.new("Frame")
     window.Name = "Window"
-    window.Size = UDim2.new(0, 500, 0, 400)
+    window.Size = UDim2.new(0, 500, 0, 430)
     window.Position = UDim2.new(0.5, 0, 0.5, 0)
     window.AnchorPoint = Vector2.new(0.5, 0.5)
     window.BackgroundColor3 = Theme.bg
@@ -916,6 +1056,10 @@ buildMenu = function()
     end, "Auto")
 
     mkButton(home, "REKLAM BUTONLARI", UDim2.new(0.5, -3, 0, 38), UDim2.new(0, 0, 0, 218), Theme.panel2, function()
+        if State.Safety.Stopped then
+            notify("BH • Güvenlik", "Koruma durduruldu, önce sürdürün.", 3)
+            return
+        end
         task.spawn(function()
             local n = clickAdButtons()
             if UI.Refs and UI.Refs.SetBusy then
@@ -936,9 +1080,15 @@ buildMenu = function()
         end)
     end, "Rescan")
 
+    local panicBtn = mkButton(home, "ACİL DURDUR", UDim2.new(1, 0, 0, 32), UDim2.new(0, 0, 0, 262), Theme.red, function()
+        if State.Safety.Stopped then resumeSafety() else disarm("kullanıcı acil durdurma") end
+        uiRefresh()
+    end, "Panic")
+    panicBtn.TextSize = 10
+
     local miniCard = Instance.new("Frame")
     miniCard.Size = UDim2.new(1, 0, 0, 52)
-    miniCard.Position = UDim2.new(0, 0, 0, 266)
+    miniCard.Position = UDim2.new(0, 0, 0, 300)
     miniCard.BackgroundColor3 = Theme.panel2
     mkCorner(miniCard, 8)
     miniCard.Parent = home
@@ -964,6 +1114,21 @@ buildMenu = function()
     numbers.AutoClaimInterval = mkNumber(settings, "Otomatik aralık (sn)", "Tarama arasındaki bekleme süresi", 174, CONFIG.AutoClaimInterval, 1, 120, function(v) CONFIG.AutoClaimInterval = v end)
     numbers.ClaimDelay = mkNumber(settings, "İşlem gecikmesi (sn)", "Remote çağrıları arasındaki gecikme", 222, CONFIG.ClaimDelay, 0, 2, function(v) CONFIG.ClaimDelay = v end)
     numbers.MaxPassesPerSweep = mkNumber(settings, "Her sweep denemesi", "Remote/ID çifti başına tekrar sayısı", 270, CONFIG.MaxPassesPerSweep, 1, 10, function(v) CONFIG.MaxPassesPerSweep = v end)
+
+    -- SAFETY ----------------------------------------------------------------
+    local safety = mkPage("safety")
+    local safetyToggles = {}
+    safetyToggles.Stealth = mkToggle(safety, "Güvenli mod", "Az çağrı, düşük skorlu remote yok, jitter'lı gecikme", 2, CONFIG.Stealth, function(v) CONFIG.Stealth = v end)
+    safetyToggles.SafetyAutoStop = mkToggle(safety, "Otomatik durdur", "Sweep/süre/hata limitlerine ulaşınca dur", 54, CONFIG.SafetyAutoStop, function(v) CONFIG.SafetyAutoStop = v end)
+
+    local safetyNumbers = {}
+    safetyNumbers.StartDelay = mkNumber(safety, "Başlangıç gecikmesi (sn)", "İlk remote çağrısından önce bekle", 112, CONFIG.StartDelay, 0, 60, function(v) CONFIG.StartDelay = v end)
+    safetyNumbers.MaxCallsPerSweep = mkNumber(safety, "Sweep çağrı limiti", "Tek sweep'te atılacak maksimum çağrı", 156, CONFIG.MaxCallsPerSweep, 5, 200, function(v) CONFIG.MaxCallsPerSweep = v end)
+    safetyNumbers.CooldownMin = mkNumber(safety, "Min. otomatik bekleme (sn)", "Otomatik sweep'ler arası rastgele alt sınır", 200, CONFIG.CooldownMin, 5, 180, function(v) CONFIG.CooldownMin = v end)
+    safetyNumbers.CooldownMax = mkNumber(safety, "Maks. otomatik bekleme (sn)", "Otomatik sweep'ler arası rastgele üst sınır", 244, CONFIG.CooldownMax, 5, 300, function(v) CONFIG.CooldownMax = v end)
+    safetyNumbers.MaxSweeps = mkNumber(safety, "Maksimum sweep", "Bu sayıya ulaşınca işlemi durdur", 288, CONFIG.MaxSweeps, 1, 500, function(v) CONFIG.MaxSweeps = v end)
+    for key, setter in pairs(safetyToggles) do toggles[key] = setter end
+    for key, box in pairs(safetyNumbers) do numbers[key] = box end
 
     -- LOGS ------------------------------------------------------------------
     local logsPage = mkPage("logs")
@@ -998,7 +1163,8 @@ buildMenu = function()
 
     -- Sidebar tabs
     local tabDefs = {
-        {"home", "ANA SAYFA"}, {"settings", "AYARLAR"}, {"logs", "LOGLAR"}, {"about", "HAKKINDA"},
+        {"home", "ANA SAYFA"}, {"settings", "AYARLAR"}, {"safety", "GÜVENLİK"},
+        {"logs", "LOGLAR"}, {"about", "HAKKINDA"},
     }
     for i, def in ipairs(tabDefs) do
         local key, text = def[1], def[2]
@@ -1019,7 +1185,7 @@ buildMenu = function()
 
     toggleMinimize = function()
         local minimized = window.Size.Y.Offset < 100
-        window.Size = minimized and UDim2.new(0, 500, 0, 400) or UDim2.new(0, 500, 0, 60)
+        window.Size = minimized and UDim2.new(0, 500, 0, 430) or UDim2.new(0, 500, 0, 60)
         sidebar.Visible = minimized
         content.Visible = minimized
         footer.Visible = minimized
@@ -1079,11 +1245,16 @@ buildMenu = function()
         r.StatFires.Text = tostring(State.Stats.Fires)
         r.StatAttempts.Text = tostring(State.Stats.Attempts)
         r.StatErrors.Text = tostring(State.Stats.Errors)
-        r.StatusTitle.Text = CONFIG.AutoClaim and "Durum: Otomatik açık" or "Durum: Hazır"
-        r.StatusSub.Text = ("Remote %d  •  ID %d  •  Buton %d"):format(
-            #State.Discovered.Remotes, #State.Discovered.RewardIds, #State.Discovered.AdButtons)
+        r.StatusTitle.Text = State.Safety.Stopped and "Durum: Güvenlik durdurdu"
+            or (CONFIG.AutoClaim and "Durum: Otomatik açık" or "Durum: Hazır")
+        r.StatusSub.Text = State.Safety.Stopped
+            and ("Sebep: " .. tostring(State.Safety.StopReason or "bilinmiyor"))
+            or ("Remote %d  •  ID %d  •  Buton %d"):format(
+                #State.Discovered.Remotes, #State.Discovered.RewardIds, #State.Discovered.AdButtons)
         r.AutoBtn.Text = CONFIG.AutoClaim and "OTOMATİK: AÇIK" or "OTOMATİK: KAPALI"
         r.AutoBtn.BackgroundColor3 = CONFIG.AutoClaim and Theme.green or Theme.panel2
+        r.PanicBtn.Text = State.Safety.Stopped and "KORUMAYI SÜRDÜR" or "ACİL DURDUR"
+        r.PanicBtn.BackgroundColor3 = State.Safety.Stopped and Theme.green or Theme.red
         for key, setter in pairs(r.Toggles) do setter(CONFIG[key], true) end
         for key, box in pairs(r.Numbers) do
             if not box:IsFocused() then box.Text = tostring(CONFIG[key]) end
@@ -1097,7 +1268,7 @@ buildMenu = function()
         StatSweeps = statRefs.Sweeps, StatFires = statRefs.Fires,
         StatAttempts = statRefs.Attempts, StatErrors = statRefs.Errors,
         StatusTitle = statusTitle, StatusSub = statusSub, AutoBtn = autoBtn,
-        Toggles = toggles, Numbers = numbers,
+        PanicBtn = panicBtn, Toggles = toggles, Numbers = numbers,
         SetBusy = function(busy, text)
             statusTitle.Text = busy and "Durum: Çalışıyor..." or "Durum: Hazır"
             if text then statusSub.Text = text end
@@ -1136,8 +1307,18 @@ end
 -- Boot
 -- ─────────────────────────────────────────────────────────────────────────────
 local function boot()
+    math.randomseed(os.time() + math.floor(os.clock() * 1000))
+    State.Safety.StartedAt = os.clock()
+    State.Safety.ArmedAt = os.clock() + (CONFIG.Stealth and randomBetween(CONFIG.StartDelay * 0.6, CONFIG.StartDelay * 1.4) or 0)
+
     log("Brookhaven Premium Ad Bypass loaded")
     log("PlaceId:", game.PlaceId, "JobId:", game.JobId)
+    if CONFIG.Stealth then
+        log(("güvenli mod açık: ilk işlem %.1f sn sonra, sweep başına en fazla %d çağrı"):format(
+            State.Safety.ArmedAt - os.clock(), CONFIG.MaxCallsPerSweep))
+    else
+        warnf("stealth mode OFF - high call volume / ban risk increased")
+    end
 
     if CONFIG.UIEnabled then
         local ok, err = pcall(buildMenu)
@@ -1167,6 +1348,8 @@ local function boot()
         ShowMenu = showMenu,
         HideMenu = hideMenu,
         ToggleMenu = toggleMenu,
+        Panic = function(reason) disarm(reason or "kullanıcı acil durdurma") end,
+        Resume = resumeSafety,
         State = State,
         Config = CONFIG,
     }

@@ -21,10 +21,12 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/oedarkwebkiller/brook
 - Provides a draggable, auto-scaling **menu with 4 tabs**:
   - **ANA SAYFA** – status, live stats (sweeps / fired / attempts / errors), claim all, auto toggle, ad-button clicker, rescan, mini log preview.
   - **AYARLAR** – toggles for auto claim, verbose console logging and GUI-button clicking; editable interval / delay / passes.
+  - **GÜVENLİK** – anti-detection/risk-reduction controls: stealth mode, auto-stop, start delay, call cap, random cooldown range, sweep limit.
   - **LOGLAR** – scrollable live log buffer with a clear button.
   - **HAKKINDA** – version info, loadstring and disclaimer.
 - Header has **minimize** and **close** buttons; closing leaves a small floating **B** button to reopen the menu.
-- Exposes a global API: `_G.BrookhavenAdBypass` / `shared.BrookhavenAdBypass` (including `ShowMenu`, `HideMenu`, `ToggleMenu`).
+- **ACİL DURDUR / KORUMAYI SÜRDÜR** button on the home page kills all remote activity instantly; the limits can also disarm automatically.
+- Exposes a global API: `_G.BrookhavenAdBypass` / `shared.BrookhavenAdBypass` (including `ShowMenu`, `HideMenu`, `ToggleMenu`, `Panic`, `Resume`).
 
 ## How it works (technical)
 
@@ -58,6 +60,8 @@ api.StartAuto()
 api.StopAuto()
 api.ToggleMenu()
 api.HideMenu()
+api.Panic()    -- instant stop
+api.Resume()   -- re-arm after a safety stop
 ```
 
 ## Configuration (top of the script)
@@ -70,6 +74,19 @@ api.HideMenu()
 - `UIEnabled` (bool) - show/hide the menu
 - `ClickButtons` (bool) - also click discovered GUI claim/watch-ad buttons
 - `Version` (string) - shown in the menu header / About tab
+
+### Safety / ban-risk reduction
+
+There is **no client-side way to guarantee immunity from a ban** - the server decides. These settings only reduce noisy, bot-like behaviour:
+
+- `Stealth` (bool) - fewer realistic payload variants instead of broad fuzzing, no `RemoteFunction` calls, only high-score remotes (`MinRemoteScore`), 1 pass per sweep, randomised call/target order, jittered delays, max 3 GUI button clicks.
+- `StartDelay` (s) - random delay before the first sweep is allowed.
+- `MaxCallsPerSweep` - hard cap on remote calls per sweep.
+- `CooldownMin` / `CooldownMax` (s) - randomised auto-sweep cooldown instead of a fixed interval.
+- `SafetyAutoStop` + `MaxSweeps` / `MaxRuntime` / `ErrorLimit` - automatic disarm when a limit is reached.
+- `Panic()` / the **ACİL DURDUR** button - immediately cancels the auto loop and blocks all further action until `Resume()` / **KORUMAYI SÜRDÜR** is pressed.
+
+Turning `Stealth` off restores the old high-volume behaviour and increases risk.
 
 ## Notes / limits
 
