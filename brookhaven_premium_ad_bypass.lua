@@ -12,6 +12,7 @@
 
 local Players          = game:GetService("Players")
 local ReplicatedStorage= game:GetService("ReplicatedStorage")
+local ReplicatedFirst  = game:GetService("ReplicatedFirst")
 local TweenService     = game:GetService("TweenService")
 local HttpService      = game:GetService("HttpService")
 local RunService       = game:GetService("RunService")
@@ -38,8 +39,10 @@ local CONFIG = {
     MaxSweeps          = 30,     -- auto-stop after this many sweeps
     MaxRuntime         = 900,    -- auto-stop after this many seconds
     JitterMax          = 0.25,   -- extra random delay per call
-    MinRemoteScore     = 4,      -- only touch high-confidence remotes in stealth mode
+    MinRemoteScore     = 2,      -- 4 was hiding real reward remotes
     ErrorLimit         = 8,      -- stop if failed calls reach this many
+    DeepScan           = false,  -- also scan all of game/PlayerGui remotes when needed
+    UiWatch            = true,   -- watch PlayerGui for new ad/store UI and rescan
 
     -- Reward categories (Ad Rewards / Free Rewards, NOT permanent gamepass grants)
     FilterCategories   = true,
@@ -243,7 +246,11 @@ local AD_KEYWORDS = {
     "prop", "item", "tool", "inventory", "furniture",
     "emote", "anim", "animation", "dance", "effect",
     "music", "song", "face", "sound",
-    "event", "season", "egg", "carnival", "halloween", "christmas"
+    "event", "season", "egg", "carnival", "halloween", "christmas",
+    -- Turkish UI labels (the game is often in Turkish on these devices)
+    "reklam", "izle", "ücretsiz", "ucretsiz", "ödül", "odul", "talep",
+    "mağaza", "magaza", "satın", "satin", "kilitli", "etkinlik",
+    "günlük", "gunluk", "hediye", "araç", "arac", "hız", "hiz", "eşya"
 }
 
 local AD_STRONG_KEYWORDS = {
@@ -254,7 +261,10 @@ local AD_STRONG_KEYWORDS = {
     "givevip", "vipreward", "vip_item", "vipitem", "unlockvip",
     "gamepassreward", "freereward", "free_reward", "adfree", "getreward",
     "unlockhouse", "unlockvehicle", "unlockcar", "unlockspeed",
-    "unlockprop", "unlockitem", "unlockemote", "unlockmusic"
+    "unlockprop", "unlockitem", "unlockemote", "unlockmusic",
+    "reklamizle", "reklam_izle", "reklamodul", "reklam_odul",
+    "odulreklam", "odul_reklam", "ucretsizodul", "ucretsiz_odul",
+    "reklamver", "reklambitir", "odulver", "odulal", "talepet"
 }
 
 local function scoreRemoteName(name)
@@ -292,6 +302,9 @@ local function scanRemotes()
         if c then table.insert(containers, c) end
     end
     table.insert(containers, ReplicatedStorage)
+    table.insert(containers, ReplicatedFirst)
+    -- Deep scan: Brookhaven sometimes hides reward remotes outside ReplicatedStorage.
+    if CONFIG.DeepScan then table.insert(containers, game) end
 
     local seen = {}
     for _, container in ipairs(containers) do
@@ -326,12 +339,12 @@ end
 local CATEGORY_DEFS = {
     {key = "VIP",      label = "VIP",          words = {"vip", "gamepass", "pass"}},
     {key = "Premium",  label = "Premium",      words = {"premium", "prem"}},
-    {key = "Houses",   label = "Ev / Arsa",    words = {"house", "home", "plot", "estate", "penthouse", "motel", "apartment", "land", "property"}},
-    {key = "Vehicles", label = "Araç / Tekne", words = {"vehicle", "car", "boat", "ride", "drive", "speed", "horse"}},
-    {key = "Props",    label = "Prop / Eşya",  words = {"prop", "item", "tool", "inventory", "furniture"}},
-    {key = "Emotes",   label = "Emote / Anim", words = {"emote", "anim", "dance", "effect"}},
-    {key = "Music",    label = "Müzik / Yüz",  words = {"music", "song", "face", "sound"}},
-    {key = "Events",   label = "Etkinlik",     words = {"event", "season", "egg", "carnival", "halloween", "christmas", "daily", "gift"}},
+    {key = "Houses",   label = "Ev / Arsa",    words = {"house", "home", "plot", "estate", "penthouse", "motel", "apartment", "land", "property", "arsa", "daire", "malikane", "konut", "villa"}},
+    {key = "Vehicles", label = "Araç / Tekne", words = {"vehicle", "car", "boat", "ride", "drive", "speed", "horse", "araç", "arac", "tekne", "hız", "hiz"}},
+    {key = "Props",    label = "Prop / Eşya",  words = {"prop", "item", "tool", "inventory", "furniture", "eşya", "esya", "mobilya"}},
+    {key = "Emotes",   label = "Emote / Anim", words = {"emote", "anim", "dance", "effect", "dans", "efekt"}},
+    {key = "Music",    label = "Müzik / Yüz",  words = {"music", "song", "face", "sound", "müzik", "muzik", "şarkı", "sarki", "yüz", "yuz"}},
+    {key = "Events",   label = "Etkinlik",     words = {"event", "season", "egg", "carnival", "halloween", "christmas", "daily", "gift", "etkinlik", "günlük", "gunluk", "hediye"}},
 }
 
 local function classifyId(value)
@@ -620,31 +633,62 @@ end
 -- ─────────────────────────────────────────────────────────────────────────────
 -- GUI "ad button" clicker
 -- ─────────────────────────────────────────────────────────────────────────────
+-- A button can have Visible=true while an ancestor is hidden - check the chain.
+local function isEffectivelyVisible(obj)
+    local cur = obj
+    while cur do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local AD_BUTTON_WORDS = {
+    "ad", "reward", "claim", "premium", "watch", "free", "gift",
+    "reklam", "izle", "ücretsiz", "ucretsiz", "ödül", "odul", "talep", "kilitli",
+}
+
 local function findAdButtons()
     local pg = getPlayerGui()
     local buttons = {}
     if not pg then return buttons end
 
     for _, obj in ipairs(pg:GetDescendants()) do
-        if obj:IsA("GuiButton") and obj.Visible then
-            local name = lower(obj.Name)
-            local text = ""
+        if obj:IsA("GuiButton") and isEffectivelyVisible(obj) then
             local ok, t = pcall(function()
-                -- TextButton has Text; ImageButton may not
                 return (obj:IsA("TextButton") and obj.Text) or obj.Name
             end)
-            if ok and t then text = lower(t) end
-
-            local hitName, _ = containsAny(name, {"ad", "reward", "claim", "premium", "watch", "free", "gift"})
-            local hitText, _ = containsAny(text, {"watch ad", "claim", "reward", "free", "premium", "get", "unlock"})
-            if hitName or hitText then
-                table.insert(buttons, obj)
+            local s = lower(t or "") .. " " .. lower(obj.Name)
+            if containsAny(s, AD_BUTTON_WORDS) then dedupePush(buttons, obj) end
+        elseif obj:IsA("TextLabel") and isEffectivelyVisible(obj) then
+            -- "Reklam İzle" is often a label inside a nameless ImageButton.
+            local ok, t = pcall(function() return obj.Text end)
+            if ok and t and containsAny(lower(t), {"watch ad", "reklam", "izle", "ücretsiz", "free", "ödül", "odul"}) then
+                local parentBtn = obj:FindFirstAncestorOfClass("GuiButton")
+                if parentBtn and isEffectivelyVisible(parentBtn) then dedupePush(buttons, parentBtn) end
             end
         end
     end
 
     State.Discovered.AdButtons = buttons
     return buttons
+end
+
+local function findStoreButtons()
+    local pg = getPlayerGui()
+    local out = {}
+    if not pg then return out end
+    local words = {"store", "shop", "buy", "purchase", "mağaza", "magaza", "satın", "satin", "ödül", "odul", "reklam"}
+    for _, obj in ipairs(pg:GetDescendants()) do
+        if obj:IsA("GuiButton") and isEffectivelyVisible(obj) then
+            local ok, t = pcall(function()
+                return (obj:IsA("TextButton") and obj.Text) or obj.Name
+            end)
+            local s = lower(t or "") .. " " .. lower(obj.Name)
+            if containsAny(s, words) then dedupePush(out, obj) end
+        end
+    end
+    return out
 end
 
 local function clickGuiButton(btn)
@@ -688,6 +732,54 @@ local function clickGuiButton(btn)
     return ok
 end
 
+-- Opens the in-game store / Ad Rewards panel first, so the buttons exist to scan.
+local function openRewardMenu()
+    local buttons = findStoreButtons()
+    local clicked = 0
+    for _, btn in ipairs(buttons) do
+        if clickGuiButton(btn) then
+            clicked = clicked + 1
+            log("opened store via:", btn:GetFullName())
+        end
+    end
+    log(("store buttons clicked: %d"):format(clicked))
+    if clicked > 0 then safeWait(randomBetween(0.4, 1.0)) end
+    return clicked
+end
+
+-- Self-test: prints exactly what the script can see right now.
+local function diagnose()
+    local lines = {}
+    local remotes = scanRemotes()
+    lines[#lines + 1] = ("REMOTE: %d aday"):format(#remotes)
+    for i, e in ipairs(remotes) do
+        if i <= 12 then lines[#lines + 1] = ("  [%d] %s (%s)"):format(e.score, e.path, e.obj.ClassName) end
+    end
+    local ids = collectRewardIds()
+    lines[#lines + 1] = ("ID: %d"):format(#ids)
+    for i, id in ipairs(ids) do
+        if i <= 12 then lines[#lines + 1] = "  " .. tostring(id) end
+    end
+    local pg = getPlayerGui()
+    if pg then
+        local texts = {}
+        for _, obj in ipairs(pg:GetDescendants()) do
+            if obj:IsA("TextLabel") or obj:IsA("TextButton") then
+                local ok, t = pcall(function() return obj.Text end)
+                if ok and t and tostring(t) ~= "" and #tostring(t) <= 60 then dedupePush(texts, tostring(t)) end
+            end
+        end
+        lines[#lines + 1] = ("GUI METİN: %d"):format(#texts)
+        for i, t in ipairs(texts) do
+            if i <= 18 then lines[#lines + 1] = "  " .. t end
+        end
+    end
+    lines[#lines + 1] = ("REKLAM BUTONU: %d   MAĞAZA BUTONU: %d"):format(#findAdButtons(), #findStoreButtons())
+    for _, line in ipairs(lines) do log(line) end
+    notify("BH • Tanı", ("Rapor loglara yazıldı (%d satır)."):format(#lines), 5)
+    return lines
+end
+
 local function clickAdButtons()
     local buttons = findAdButtons()
     local clicked = 0
@@ -707,6 +799,51 @@ local function clickAdButtons()
         log(("clicked %d ad/reward GUI buttons"):format(clicked))
     end
     return clicked
+end
+
+-- The game creates the "Reklam İzle" buttons only when the reward panel opens.
+-- Watching PlayerGui catches panels that appear after the initial load scan.
+local function watchUi()
+    if not CONFIG.UiWatch then return end
+    local pg = getPlayerGui()
+    if not pg then return end
+    local last = 0
+    pg.DescendantAdded:Connect(function(obj)
+        if not CONFIG.UiWatch or not State.Running or State.Safety.Stopped then return end
+        local ok, isUi = pcall(function()
+            return obj:IsA("GuiButton") or obj:IsA("TextLabel")
+        end)
+        if not ok or not isUi then return end
+        -- Ignore our own menu/log labels - otherwise they can self-trigger clicks.
+        if UI.Refs and UI.Refs.gui then
+            local okSelf, isSelf = pcall(function()
+                return obj:FindFirstAncestorOfClass("ScreenGui") == UI.Refs.gui
+            end)
+            if okSelf and isSelf then return end
+        end
+        local s = ""
+        pcall(function()
+            s = ((obj:IsA("TextButton") and obj.Text)
+                or (obj:IsA("TextLabel") and obj.Text)
+                or obj.Name)
+        end)
+        if not containsAny(lower(tostring(s)), AD_BUTTON_WORDS) then return end
+        local now = os.clock()
+        if now - last < 2 then return end -- debounce panel creation bursts
+        last = now
+        log("yeni reklam/ödül arayüzü algılandı:", obj:GetFullName())
+        task.spawn(function()
+            local remotes = scanRemotes()
+            local ids = collectRewardIds()
+            local buttons = findAdButtons()
+            if UI.Refs and UI.Refs.SetBusy then
+                UI.Refs.SetBusy(false, ("%d remote • %d ID • %d buton"):format(#remotes, #ids, #buttons))
+            end
+            uiRefresh()
+            if CONFIG.ClickButtons and not State.Safety.Stopped then clickAdButtons() end
+        end)
+    end)
+    log("PlayerGui arayüz izleyicisi açık")
 end
 
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -739,6 +876,12 @@ local function sweep(reason)
         UI.Refs.SetBusy(true, "Remote ve ödül ID'leri taranıyor...")
     end
     log(("--- sweep #%d (%s) ---"):format(State.Stats.Sweeps, tostring(reason or "manual")))
+
+    -- Ad reward buttons only exist while the store/reward panel is open.
+    -- Open it first, otherwise every scan sees "0 ads" and does nothing.
+    if CONFIG.ClickButtons and #findAdButtons() == 0 then
+        openRewardMenu()
+    end
 
     local remotes, ids = scanRemotes(), collectRewardIds()
 
@@ -1041,7 +1184,7 @@ buildMenu = function()
 
     local window = Instance.new("Frame")
     window.Name = "Window"
-    window.Size = UDim2.new(0, 500, 0, 430)
+    window.Size = UDim2.new(0, 500, 0, 470)
     window.Position = UDim2.new(0.5, 0, 0.5, 0)
     window.AnchorPoint = Vector2.new(0.5, 0.5)
     window.BackgroundColor3 = Theme.bg
@@ -1163,7 +1306,8 @@ buildMenu = function()
         uiRefresh()
     end, "Auto")
 
-    mkButton(home, "REKLAM BUTONLARI", UDim2.new(0.5, -3, 0, 38), UDim2.new(0, 0, 0, 218), Theme.panel2, function()
+    local smallBtnSize = UDim2.new(1 / 3, -3, 0, 38)
+    local clickBtn = mkButton(home, "REKLAM BUTONLARI", smallBtnSize, UDim2.new(0, 0, 0, 218), Theme.panel2, function()
         if State.Safety.Stopped then
             notify("BH • Güvenlik", "Koruma durduruldu, önce sürdürün.", 3)
             return
@@ -1175,8 +1319,21 @@ buildMenu = function()
             end
         end)
     end, "ClickButtons")
+    clickBtn.TextSize = 9
 
-    mkButton(home, "YENİDEN TARA", UDim2.new(0.5, -3, 0, 38), UDim2.new(0.5, 3, 0, 218), Theme.panel2, function()
+    local storeBtn = mkButton(home, "MAĞAZAYI AÇ", smallBtnSize, UDim2.new(1 / 3, 1, 0, 218), Theme.panel2, function()
+        task.spawn(function()
+            local opened = openRewardMenu()
+            local buttons = findAdButtons()
+            if UI.Refs and UI.Refs.SetBusy then
+                UI.Refs.SetBusy(false, ("%d mağaza butonu, %d reklam butonu"):format(opened, #buttons))
+            end
+            uiRefresh()
+        end)
+    end, "OpenStore")
+    storeBtn.TextSize = 9
+
+    local rescanBtn = mkButton(home, "YENİDEN TARA", smallBtnSize, UDim2.new(2 / 3, 2, 0, 218), Theme.panel2, function()
         task.spawn(function()
             local remotes = scanRemotes()
             local ids = collectRewardIds()
@@ -1187,6 +1344,7 @@ buildMenu = function()
             uiRefresh()
         end)
     end, "Rescan")
+    rescanBtn.TextSize = 9
 
     local panicBtn = mkButton(home, "ACİL DURDUR", UDim2.new(1, 0, 0, 32), UDim2.new(0, 0, 0, 262), Theme.red, function()
         if State.Safety.Stopped then resumeSafety() else disarm("kullanıcı acil durdurma") end
@@ -1222,6 +1380,8 @@ buildMenu = function()
     numbers.AutoClaimInterval = mkNumber(settings, "Otomatik aralık (sn)", "Tarama arasındaki bekleme süresi", 174, CONFIG.AutoClaimInterval, 1, 120, function(v) CONFIG.AutoClaimInterval = v end)
     numbers.ClaimDelay = mkNumber(settings, "İşlem gecikmesi (sn)", "Remote çağrıları arasındaki gecikme", 222, CONFIG.ClaimDelay, 0, 2, function(v) CONFIG.ClaimDelay = v end)
     numbers.MaxPassesPerSweep = mkNumber(settings, "Her sweep denemesi", "Remote/ID çifti başına tekrar sayısı", 270, CONFIG.MaxPassesPerSweep, 1, 10, function(v) CONFIG.MaxPassesPerSweep = v end)
+    toggles.DeepScan = mkMiniToggle(settings, "Derin tarama (tüm game ağacı)", 318, CONFIG.DeepScan, function(v) CONFIG.DeepScan = v end)
+    toggles.UiWatch = mkMiniToggle(settings, "Reklam paneli izleyici", 352, CONFIG.UiWatch, function(v) CONFIG.UiWatch = v end)
 
     -- SAFETY ----------------------------------------------------------------
     local safety = mkPage("safety")
@@ -1273,6 +1433,10 @@ buildMenu = function()
     logBox.CanvasSize = UDim2.new(0, 0, 0, 0)
     mkCorner(logBox, 8)
     logBox.Parent = logsPage
+    local diagBtn = mkButton(logsPage, "TANI / TEST", UDim2.new(0, 100, 0, 30), UDim2.new(1, -238, 1, -34), Theme.accent, function()
+        task.spawn(function() diagnose() end)
+    end, "Diagnose")
+    diagBtn.TextSize = 9
     mkButton(logsPage, "LOGLARI TEMİZLE", UDim2.new(0, 132, 0, 30), UDim2.new(1, -132, 1, -34), Theme.red, function()
         for i = #State.Logs, 1, -1 do State.Logs[i] = nil end
         refreshLogs()
@@ -1316,7 +1480,7 @@ buildMenu = function()
 
     toggleMinimize = function()
         local minimized = window.Size.Y.Offset < 100
-        window.Size = minimized and UDim2.new(0, 500, 0, 430) or UDim2.new(0, 500, 0, 60)
+        window.Size = minimized and UDim2.new(0, 500, 0, 470) or UDim2.new(0, 500, 0, 60)
         sidebar.Visible = minimized
         content.Visible = minimized
         footer.Visible = minimized
@@ -1476,6 +1640,9 @@ local function boot()
     end)
     if not ok then warnf("initial scan error:", err) end
 
+    local watchOk, watchErr = pcall(watchUi)
+    if not watchOk then warnf("UI watcher failed:", watchErr) end
+
     uiRefresh()
     notify("Brookhaven Ad Bypass", "Loaded. Use the menu to Claim All / Auto.", 5)
 
@@ -1486,6 +1653,8 @@ local function boot()
         ScanRemotes = scanRemotes,
         ScanIds = collectRewardIds,
         ScanButtons = findAdButtons,
+        Diagnose   = diagnose,
+        OpenStore  = openRewardMenu,
         ShowMenu = showMenu,
         HideMenu = hideMenu,
         ToggleMenu = toggleMenu,

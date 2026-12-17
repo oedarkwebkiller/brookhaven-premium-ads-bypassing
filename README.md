@@ -18,22 +18,25 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/oedarkwebkiller/brook
 - Scans `ReplicatedStorage` and `PlayerGui` for reward identifiers (module keys, values, button/label text, attributes) and groups them into categories.
 - Tries a broad set of argument shapes against discovered remotes (RemoteEvent `FireServer` and RemoteFunction `InvokeServer`).
 - Optionally clicks visible ad/reward/claim GUI buttons (uses `firesignal` / `getconnections` when available).
-- Provides a draggable, auto-scaling **menu with 4 tabs**:
-  - **ANA SAYFA** – status, live stats (sweeps / fired / attempts / errors), claim all, auto toggle, ad-button clicker, rescan, mini log preview.
-  - **AYARLAR** – toggles for auto claim, verbose console logging and GUI-button clicking; editable interval / delay / passes.
+- Opens the in-game **store / Ad Rewards panel** before scanning, because the reward buttons and remotes are usually created only while that panel is open.
+- Watches `PlayerGui` for newly created ad/reward panels (`UiWatch`) and rescans/clicks when they appear.
+- Recognises both English and **Turkish** UI text (`reklam izle`, `ücretsiz`, `ödül`, `mağaza`, `satın al`, ...).
+- Provides a draggable, auto-scaling **menu with 6 tabs**:
+  - **ANA SAYFA** – status, live stats (sweeps / fired / attempts / errors), claim all, auto toggle, ad-button clicker, **MAĞAZAYI AÇ**, rescan, mini log preview.
+  - **AYARLAR** – toggles for auto claim, verbose console logging, GUI-button clicking, deep scan and UI watcher; editable interval / delay / passes.
   - **ÖDÜLLER** – enable/disable reward categories individually and scan what was found per category.
   - **GÜVENLİK** – anti-detection/risk-reduction controls: stealth mode, auto-stop, start delay, call cap, random cooldown range, sweep limit.
-  - **LOGLAR** – scrollable live log buffer with a clear button.
+  - **LOGLAR** – scrollable live log buffer with a **TANI / TEST** button and a clear button.
   - **HAKKINDA** – version info, loadstring and disclaimer.
 - Header has **minimize** and **close** buttons; closing leaves a small floating **B** button to reopen the menu.
 - **ACİL DURDUR / KORUMAYI SÜRDÜR** button on the home page kills all remote activity instantly; the limits can also disarm automatically.
-- Exposes a global API: `_G.BrookhavenAdBypass` / `shared.BrookhavenAdBypass` (including `ShowMenu`, `HideMenu`, `ToggleMenu`, `Panic`, `Resume`).
+- Exposes a global API: `_G.BrookhavenAdBypass` / `shared.BrookhavenAdBypass` (including `ShowMenu`, `HideMenu`, `ToggleMenu`, `Panic`, `Resume`, `Diagnose`, `OpenStore`).
 
 ## How it works (technical)
 
 Brookhaven's "watch ad for premium item" flow is client-driven: the client watches a rewarded ad, then tells the server the reward was earned via a RemoteEvent/RemoteFunction. This script:
 
-1. Discovers likely reward remotes by keyword scoring (`reward`, `ad`, `premium`, `claim`, etc.).
+1. Discovers likely reward remotes by keyword scoring (`reward`, `ad`, `premium`, `vip`, `house`, `vehicle`, `claim`, `reklam`, `ödül`, etc.), optionally deep-scanning the whole game tree.
 2. Discovers likely reward IDs/names from game objects and UI.
 3. Invokes each candidate remote with multiple common payload variants (no-arg, id-only, action+id, table payloads like `{rewardId=...}`, `{action="claim", reward=...}`, etc.).
 4. Repeats on a timer in Auto mode.
@@ -63,7 +66,17 @@ api.ToggleMenu()
 api.HideMenu()
 api.Panic()    -- instant stop
 api.Resume()   -- re-arm after a safety stop
+api.OpenStore()-- open the in-game Ad Rewards / store panel
+api.Diagnose() -- print what the script currently sees into the logs
 ```
+
+### "Reklamları algılamıyor" / nothing is found
+
+1. Join a server and **open the in-game store / Ad Rewards panel manually** once, then press **MAĞAZAYI AÇ** and **YENİDEN TARA**. The script also does this automatically on each sweep, but a manual open is the fastest check.
+2. Press **TANI / TEST** in the **LOGLAR** tab (or `api.Diagnose()`). It prints the remote count, top remote names/scores, discovered IDs, visible GUI texts and the ad/store button counts into the log panel.
+3. If `REMOTE: 0` → enable **Derin tarama** in **AYARLAR** and rescan; Brookhaven sometimes relocates reward remotes outside `ReplicatedStorage`.
+4. If `REKLAM BUTONU: 0` but you can see a "Reklam İzle" text on screen → its parent is likely an `ImageButton`; the scan now resolves the parent button from labels, and the **Reklam paneli izleyici** catches panels created after load. Make sure **Reklam butonlarına tıkla** is on.
+5. If remotes/IDs are found but nothing happens → rewards may now require a **server-verified ad receipt**, which cannot be forged by firing remotes (see Notes below). The self-test tells you which stage is failing so we can adapt the payload list.
 
 ## Configuration (top of the script)
 
@@ -74,6 +87,10 @@ api.Resume()   -- re-arm after a safety stop
 - `MaxPassesPerSweep` - retries per remote/target
 - `UIEnabled` (bool) - show/hide the menu
 - `ClickButtons` (bool) - also click discovered GUI claim/watch-ad buttons
+- `DeepScan` (bool) - scan the whole `game` tree for remotes, not just `ReplicatedStorage`
+- `UiWatch` (bool) - watch `PlayerGui` for newly opened ad/reward panels and rescan
+- `MinRemoteScore` (number) - minimum keyword score for a remote in stealth mode
+- `FilterCategories` / `RewardCategories` - which discovered reward IDs get targeted
 - `Version` (string) - shown in the menu header / About tab
 
 ### Safety / ban-risk reduction
