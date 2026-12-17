@@ -1,7 +1,10 @@
 --[[
     Brookhaven Premium Ad Bypass
     For Delta / Android executors (and other Luau executors)
-    Goal: bypass the rewarded-ad gate and claim all available premium reward items.
+    Goal: bypass the rewarded-ad gate and claim all available Ad Reward / Free
+    Reward items (premium/vip-linked, houses, vehicles, speed, props, emotes...).
+    NOTE: permanent Roblox gamepasses (VIP/Premium) are server-validated and
+    cannot be granted by this script - only temporary ad rewards are targeted.
 
     Usage (after pushing to your repo):
     loadstring(game:HttpGet("https://raw.githubusercontent.com/oedarkwebkiller/brookhaven-premium-ads-bypassing/main/brookhaven_premium_ad_bypass.lua"))()
@@ -37,7 +40,20 @@ local CONFIG = {
     JitterMax          = 0.25,   -- extra random delay per call
     MinRemoteScore     = 4,      -- only touch high-confidence remotes in stealth mode
     ErrorLimit         = 8,      -- stop if failed calls reach this many
-    Version            = "2.1",
+
+    -- Reward categories (Ad Rewards / Free Rewards, NOT permanent gamepass grants)
+    FilterCategories   = true,
+    RewardCategories = {
+        Premium  = true,
+        VIP      = true,
+        Houses   = true,
+        Vehicles = true,
+        Props    = true,
+        Emotes   = true,
+        Music    = true,
+        Events   = true,
+    },
+    Version            = "2.2",
 }
 
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -51,6 +67,7 @@ local State = {
         Remotes    = {},   -- {Instance}
         RewardIds  = {},   -- {string}
         AdButtons  = {},   -- {GuiButton}
+        Categories = {},   -- category -> {string ids}
     },
     Stats = {
         Sweeps     = 0,
@@ -215,16 +232,29 @@ end
 -- Remote discovery
 -- ─────────────────────────────────────────────────────────────────────────────
 local AD_KEYWORDS = {
-    "reward", "rewarded", "ad", "ads", "advert", "video",
-    "premium", "unlock", "claim", "gift", "bonus", "daily",
-    "offer", "watch", "prize"
+    -- ad / reward flow
+    "reward", "rewarded", "ad", "ads", "advert", "video", "watch",
+    "claim", "gift", "bonus", "daily", "offer", "prize", "free",
+    -- access / gamepass language
+    "premium", "vip", "gamepass", "pass", "unlock", "access", "trial", "temp",
+    -- Brookhaven content categories (Ad Rewards rotates these)
+    "house", "home", "plot", "estate", "penthouse", "motel", "apartment", "land", "property",
+    "vehicle", "car", "boat", "ride", "drive", "speed", "horse",
+    "prop", "item", "tool", "inventory", "furniture",
+    "emote", "anim", "animation", "dance", "effect",
+    "music", "song", "face", "sound",
+    "event", "season", "egg", "carnival", "halloween", "christmas"
 }
 
 local AD_STRONG_KEYWORDS = {
     "rewardedad", "rewarded_ad", "rewardad", "adreward", "ad_reward",
     "claimreward", "claim_reward", "watchad", "watch_ad",
     "adcomplete", "ad_complete", "givepremium", "unlockpremium",
-    "premiumreward", "premium_reward", "receiveadreward"
+    "premiumreward", "premium_reward", "receiveadreward",
+    "givevip", "vipreward", "vip_item", "vipitem", "unlockvip",
+    "gamepassreward", "freereward", "free_reward", "adfree", "getreward",
+    "unlockhouse", "unlockvehicle", "unlockcar", "unlockspeed",
+    "unlockprop", "unlockitem", "unlockemote", "unlockmusic"
 }
 
 local function scoreRemoteName(name)
@@ -293,6 +323,27 @@ end
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Reward ID / name discovery
 -- ─────────────────────────────────────────────────────────────────────────────
+local CATEGORY_DEFS = {
+    {key = "VIP",      label = "VIP",          words = {"vip", "gamepass", "pass"}},
+    {key = "Premium",  label = "Premium",      words = {"premium", "prem"}},
+    {key = "Houses",   label = "Ev / Arsa",    words = {"house", "home", "plot", "estate", "penthouse", "motel", "apartment", "land", "property"}},
+    {key = "Vehicles", label = "Araç / Tekne", words = {"vehicle", "car", "boat", "ride", "drive", "speed", "horse"}},
+    {key = "Props",    label = "Prop / Eşya",  words = {"prop", "item", "tool", "inventory", "furniture"}},
+    {key = "Emotes",   label = "Emote / Anim", words = {"emote", "anim", "dance", "effect"}},
+    {key = "Music",    label = "Müzik / Yüz",  words = {"music", "song", "face", "sound"}},
+    {key = "Events",   label = "Etkinlik",     words = {"event", "season", "egg", "carnival", "halloween", "christmas", "daily", "gift"}},
+}
+
+local function classifyId(value)
+    local s = lower(value)
+    for _, def in ipairs(CATEGORY_DEFS) do
+        for _, word in ipairs(def.words) do
+            if string.find(s, word, 1, true) then return def.key end
+        end
+    end
+    return "Other"
+end
+
 local function collectRewardIds()
     local ids = {}
 
@@ -301,6 +352,12 @@ local function collectRewardIds()
         local n = lower(obj.Name)
         local isRewardish = string.find(n, "reward", 1, true)
             or string.find(n, "premium", 1, true)
+            or string.find(n, "vip", 1, true)
+            or string.find(n, "gamepass", 1, true)
+            or string.find(n, "house", 1, true)
+            or string.find(n, "vehicle", 1, true)
+            or string.find(n, "prop", 1, true)
+            or string.find(n, "emote", 1, true)
             or string.find(n, "aditem", 1, true)
             or string.find(n, "ad_item", 1, true)
             or string.find(n, "gift", 1, true)
@@ -348,8 +405,10 @@ local function collectRewardIds()
             if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
                 local text = tostring(obj.Text or "")
                 local name = tostring(obj.Name or "")
-                local hit = containsAny(text, {"reward", "claim", "watch ad", "free", "premium", "unlock"})
-                         or containsAny(name, {"reward", "claim", "ad", "premium", "gift"})
+                local hit = containsAny(text, {"reward", "claim", "watch ad", "free", "premium", "vip", "unlock",
+                    "house", "car", "vehicle", "speed", "prop", "emote", "music"})
+                         or containsAny(name, {"reward", "claim", "ad", "premium", "vip", "gift",
+                    "house", "car", "vehicle", "speed", "prop", "emote", "music"})
                 if hit and #text > 0 and #text <= 60 then
                     -- don't add pure generic UI words
                     local lt = lower(text)
@@ -379,14 +438,26 @@ local function collectRewardIds()
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj:IsA("ProximityPrompt") then
             local n = lower(obj.Name .. " " .. tostring(obj.ObjectText) .. " " .. tostring(obj.ActionText))
-            if string.find(n, "reward", 1, true) or string.find(n, "premium", 1, true) or string.find(n, "ad", 1, true) then
+            if containsAny(n, {"reward", "premium", "vip", "ad", "house", "vehicle", "car", "prop", "gift"}) then
                 dedupePush(ids, obj.Name)
             end
         end
     end
 
+    -- Group everything by category so the menu can filter what gets claimed.
+    State.Discovered.Categories = { Other = {} }
+    for _, def in ipairs(CATEGORY_DEFS) do
+        State.Discovered.Categories[def.key] = {}
+    end
+    for _, id in ipairs(ids) do
+        dedupePush(State.Discovered.Categories[classifyId(id)], id)
+    end
+
     State.Discovered.RewardIds = ids
     log(("discovered %d reward/premium identifiers"):format(#ids))
+    for _, def in ipairs(CATEGORY_DEFS) do
+        log(("  %s: %d"):format(def.label, #State.Discovered.Categories[def.key]))
+    end
     for i, id in ipairs(ids) do
         if i <= 40 then log("  id:", id) end
     end
@@ -502,7 +573,9 @@ local function buildSafeVariants(rewardId)
         push(rewardId)
         push("Claim", rewardId)
         push({RewardId = rewardId})
-        push({action = "claim", rewardId = rewardId})
+        -- Brookhaven ad rewards last 10 or 30 minutes (600 / 1800 seconds)
+        push({action = "claim", rewardId = rewardId, duration = 600})
+        push({rewardId = rewardId, duration = 1800})
     end
     return variants
 end
@@ -669,13 +742,15 @@ local function sweep(reason)
 
     local remotes, ids = scanRemotes(), collectRewardIds()
 
-    -- If we found no IDs, still try remotes with no-arg/boolean payloads
+    -- If we found no IDs, still try remotes with no-arg/boolean payloads.
+    -- Only include categories enabled in the Rewards tab (unknown IDs always pass).
     local targets = {}
-    if #ids == 0 then
-        table.insert(targets, "__NO_ID__")
-    else
-        for _, id in ipairs(ids) do table.insert(targets, id) end
+    for _, id in ipairs(ids) do
+        local cat = classifyId(id)
+        local allowed = not CONFIG.FilterCategories or cat == "Other" or CONFIG.RewardCategories[cat]
+        if allowed then table.insert(targets, id) end
     end
+    if #targets == 0 then table.insert(targets, "__NO_ID__") end
 
     -- Randomise order so the pattern is not identical on every sweep.
     if CONFIG.Stealth then
@@ -871,6 +946,39 @@ local function mkToggle(parent, title, desc, y, initial, onChange)
         value = v and true or false
         track.BackgroundColor3 = value and Theme.green or Theme.panel2
         knob.Position = value and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+        if not silent then pcall(onChange, value) end
+    end
+    set(initial, true)
+    track.MouseButton1Click:Connect(function() set(not value) end)
+    return set
+end
+
+local function mkMiniToggle(parent, title, y, initial, onChange)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -4, 0, 30)
+    row.Position = UDim2.new(0, 2, 0, y)
+    row.BackgroundColor3 = Theme.card
+    mkCorner(row, 7)
+    row.Parent = parent
+
+    mkText(row, title, UDim2.new(1, -56, 0, 20), UDim2.new(0, 10, 0.5, -10), {Font = Enum.Font.GothamBold, TextSize = 10})
+    local track = Instance.new("TextButton")
+    track.Size = UDim2.new(0, 36, 0, 20)
+    track.Position = UDim2.new(1, -44, 0.5, -10)
+    track.Text = ""
+    mkCorner(track, 10)
+    track.Parent = row
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 14, 0, 14)
+    knob.BackgroundColor3 = Theme.text
+    mkCorner(knob, 7)
+    knob.Parent = track
+
+    local value = initial
+    local function set(v, silent)
+        value = v and true or false
+        track.BackgroundColor3 = value and Theme.green or Theme.panel2
+        knob.Position = value and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
         if not silent then pcall(onChange, value) end
     end
     set(initial, true)
@@ -1130,6 +1238,29 @@ buildMenu = function()
     for key, setter in pairs(safetyToggles) do toggles[key] = setter end
     for key, box in pairs(safetyNumbers) do numbers[key] = box end
 
+    -- REWARDS ----------------------------------------------------------------
+    local rewards = mkPage("rewards")
+    mkText(rewards, "ÖDÜL KATEGORİLERİ", UDim2.new(1, 0, 0, 20), UDim2.new(0, 0, 0, 0), {Font = Enum.Font.GothamBold, TextSize = 12})
+    local categorySetters = {}
+    for i, def in ipairs(CATEGORY_DEFS) do
+        categorySetters[def.key] = mkMiniToggle(rewards, def.label, 24 + (i - 1) * 34,
+            CONFIG.RewardCategories[def.key], function(v) CONFIG.RewardCategories[def.key] = v end)
+    end
+    local categorySummary = mkText(rewards, "Tara: henüz veri yok", UDim2.new(1, 0, 0, 18), UDim2.new(0, 0, 1, -54), {
+        Color = Theme.dim, TextSize = 9, Wrap = true, YAlign = Enum.TextYAlignment.Top, Name = "CategorySummary",
+    })
+    mkButton(rewards, "KATEGORİLERİ TARA", UDim2.new(1, 0, 0, 32), UDim2.new(0, 0, 1, -34), Theme.accent, function()
+        task.spawn(function()
+            local remotes = scanRemotes()
+            local ids = collectRewardIds()
+            local buttons = findAdButtons()
+            uiRefresh()
+            if UI.Refs and UI.Refs.SetBusy then
+                UI.Refs.SetBusy(false, ("%d remote • %d ID • %d buton"):format(#remotes, #ids, #buttons))
+            end
+        end)
+    end, "ScanCategories")
+
     -- LOGS ------------------------------------------------------------------
     local logsPage = mkPage("logs")
     local logBox = Instance.new("ScrollingFrame")
@@ -1163,12 +1294,12 @@ buildMenu = function()
 
     -- Sidebar tabs
     local tabDefs = {
-        {"home", "ANA SAYFA"}, {"settings", "AYARLAR"}, {"safety", "GÜVENLİK"},
-        {"logs", "LOGLAR"}, {"about", "HAKKINDA"},
+        {"home", "ANA SAYFA"}, {"settings", "AYARLAR"}, {"rewards", "ÖDÜLLER"},
+        {"safety", "GÜVENLİK"}, {"logs", "LOGLAR"}, {"about", "HAKKINDA"},
     }
     for i, def in ipairs(tabDefs) do
         local key, text = def[1], def[2]
-        local btn = mkButton(sidebar, "  " .. text, UDim2.new(1, -12, 0, 38), UDim2.new(0, 6, 0, 8 + (i - 1) * 46),
+        local btn = mkButton(sidebar, "  " .. text, UDim2.new(1, -12, 0, 38), UDim2.new(0, 6, 0, 8 + (i - 1) * 42),
             Theme.panel2, function() showTab(key) end, "Tab_" .. key)
         btn.TextXAlignment = Enum.TextXAlignment.Left
         tabButtons[key] = btn
@@ -1256,8 +1387,17 @@ buildMenu = function()
         r.PanicBtn.Text = State.Safety.Stopped and "KORUMAYI SÜRDÜR" or "ACİL DURDUR"
         r.PanicBtn.BackgroundColor3 = State.Safety.Stopped and Theme.green or Theme.red
         for key, setter in pairs(r.Toggles) do setter(CONFIG[key], true) end
+        for key, setter in pairs(r.CategoryToggles) do setter(CONFIG.RewardCategories[key], true) end
         for key, box in pairs(r.Numbers) do
             if not box:IsFocused() then box.Text = tostring(CONFIG[key]) end
+        end
+        if r.CategorySummary then
+            local parts = {}
+            for _, def in ipairs(CATEGORY_DEFS) do
+                local list = State.Discovered.Categories[def.key] or {}
+                parts[#parts + 1] = def.label .. ": " .. #list
+            end
+            r.CategorySummary.Text = table.concat(parts, "   •   ")
         end
     end
 
@@ -1269,6 +1409,7 @@ buildMenu = function()
         StatAttempts = statRefs.Attempts, StatErrors = statRefs.Errors,
         StatusTitle = statusTitle, StatusSub = statusSub, AutoBtn = autoBtn,
         PanicBtn = panicBtn, Toggles = toggles, Numbers = numbers,
+        CategoryToggles = categorySetters, CategorySummary = categorySummary,
         SetBusy = function(busy, text)
             statusTitle.Text = busy and "Durum: Çalışıyor..." or "Durum: Hazır"
             if text then statusSub.Text = text end
